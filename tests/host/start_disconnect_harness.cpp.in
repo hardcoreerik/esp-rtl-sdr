@@ -12,8 +12,13 @@ struct esp_rtl_sdr_handle {
     std::atomic<bool> device_gone{false}, start_inflight{false};
     std::atomic<bool> ep0_sideband_busy{false};
     void *dev = reinterpret_cast<void *>(1), *probe_q = nullptr;
+    void *client = reinterpret_cast<void *>(3), *ctrl_mutex = reinterpret_cast<void *>(4);
+    bool iface_claimed = false;
+    uint8_t usb_parent_addr = 0, usb_hub_port = 0, logical_index = 0;
     uint8_t open_addr = 1;
-    bool streaming = false, ep_stall_recover = false;
+    bool streaming = false, ep_stall_recover = false, destroying = false;
+    unsigned live_urbs = 0;
+    std::atomic<bool> ctrl_inflight{false};
     esp_rtl_sdr_state_t state = ESP_RTL_SDR_STATE_IDLE;
     RtlProfileId profile = RtlProfileId::Supported;
     esp_rtl_sdr_device_info_t info{};
@@ -44,11 +49,24 @@ static esp_err_t check_not_reentrant(esp_rtl_sdr_handle *) { return ESP_OK; }
 static void set_error_unlocked(esp_rtl_sdr_handle *h, esp_err_t error) { h->error = error; }
 static bool rtl_profile_supports_stream(RtlProfileId) { return true; }
 static bool rtl_profile_supports_rf_hz(RtlProfileId, uint32_t) { return true; }
-static bool release_after_unplug(esp_rtl_sdr_handle *h) {
-    h->ep0_sideband_busy = true;
-    return true;
+#define pdTRUE 1
+static bool close_ok = true, release_ok = true, ctrl_lock_ok = true;
+static int releases, claims_released;
+static struct { int claims = 0; } s_usb_session;
+static bool session_lock() { return true; }
+static void session_unlock() {}
+static void rtl_claim_release(int *, uint8_t, uint8_t) { ++claims_released; }
+static int xSemaphoreTake(void *, unsigned) { return ctrl_lock_ok ? pdTRUE : 0; }
+static void xSemaphoreGive(void *) {}
+static esp_err_t usb_host_interface_release(void *, void *, int) {
+    ++releases; return release_ok ? ESP_OK : ESP_RTL_SDR_ERR_USB;
 }
-static void close_opened_device(esp_rtl_sdr_handle *h) { ++closed; h->dev = nullptr; }
+static esp_err_t usb_host_device_close(void *, void *) {
+    if (!close_ok) return ESP_RTL_SDR_ERR_USB;
+    ++closed; return ESP_OK;
+}
+// ACTUAL_CLOSE_OPENED
+// ACTUAL_RELEASE_UNPLUG
 static void clear_profile_runtime_state(esp_rtl_sdr_handle *h) { h->profile = RtlProfileId::Unknown; }
 static int xQueueSend(void *, const uint8_t *, unsigned) { ++rescans; return 1; }
 static void emit_after_unlock(esp_rtl_sdr_handle *, esp_rtl_sdr_event_t event, const void *payload,
@@ -98,7 +116,7 @@ static void callback(esp_rtl_sdr_event_t event, const void *, void *) {
     if (event == ESP_RTL_SDR_EVT_DISCONNECTED) ++disconnected;
 }
 static void reset() {
-    api_locked = false;
+    api_locked = false; close_ok = release_ok = ctrl_lock_ok = true; releases = claims_released = 0;
     cleanup_result=ESP_OK;
     lock_calls = fail_lock_call = closed = stopped = replacement_cleanup = started = disconnected = rescans = 0;
 }
@@ -139,11 +157,27 @@ int main() {
         expect(actual_start_phases(&gone, Scenario::Success) == ESP_RTL_SDR_ERR_NO_DEVICE, "reject start during teardown");
         expect(stopped == 0 && !gone.start_inflight, "rejected start never owns USB resources");
         reset();
-        esp_rtl_sdr_handle retry; retry.device_gone = true; fail_lock_call = 2;
-        expect(!complete_pending_disconnect(&retry), "failed final lock leaves teardown pending");
-        expect(retry.device_gone && !retry.ep0_sideband_busy, "retry does not leak the EP0 window");
+        esp_rtl_sdr_handle retry; retry.device_gone = true;
+        retry.ep0_sideband_busy = true;
+        expect(!complete_pending_disconnect(&retry) && closed == 0 && retry.ep0_sideband_busy, "EP0 owner retained");
+        retry.ep0_sideband_busy = false; retry.live_urbs = 1;
+        expect(!complete_pending_disconnect(&retry) && closed == 0 && !retry.ep0_sideband_busy, "live URB blocks close");
+        retry.live_urbs = 0; retry.ctrl_inflight = true;
+        expect(!complete_pending_disconnect(&retry) && closed == 0, "control owner blocks close");
+        retry.ctrl_inflight = false; retry.iface_claimed = true; ctrl_lock_ok = false;
+        expect(!complete_pending_disconnect(&retry) && releases == 0 && closed == 0, "control lock contention blocks release");
+        ctrl_lock_ok = true; release_ok = false;
+        expect(!complete_pending_disconnect(&retry) && retry.iface_claimed && releases == 1 && closed == 0 && claims_released == 0, "interface release failure retains claim");
+        release_ok = true; close_ok = false;
+        expect(!complete_pending_disconnect(&retry) && retry.device_gone && retry.dev && !retry.ep0_sideband_busy, "failed close keeps attachment");
+        expect(retry.state == ESP_RTL_SDR_STATE_FAULT && disconnected == 0, "no false idle or event");
+        close_ok = true; fail_lock_call = lock_calls + 1;
+        expect(!complete_pending_disconnect(&retry) && retry.device_gone, "API contention defers");
         fail_lock_call = 0;
         expect(complete_pending_disconnect(&retry) && !retry.device_gone, "teardown retry completes");
+        expect(closed == 1 && !retry.dev && releases == 2 && claims_released == 1, "exactly one successful close and claim release");
+        reset(); esp_rtl_sdr_handle destroying; destroying.device_gone = true; destroying.destroying = true;
+        expect(!complete_pending_disconnect(&destroying) && closed == 0, "uninstall owns teardown");
         std::printf("actual start/disconnect checks=%d PASS\n", checks);
         return 0;
     } catch (const std::exception &error) {

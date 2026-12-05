@@ -27,6 +27,8 @@ failure = start_fn[start_fn.index("    const esp_err_t cleanup_result = stop_str
 for marker, code in [
     ("// ACTUAL_START_SCOPE", scope),
     ("// ACTUAL_DISCONNECT", disconnect),
+    ("// ACTUAL_RELEASE_UNPLUG", function("static bool release_after_unplug(")),
+    ("// ACTUAL_CLOSE_OPENED", function("static bool close_opened_device(")),
     ("// ACTUAL_START_ADMISSION", admission),
     ("// ACTUAL_START_COMMIT", commit),
     ("// ACTUAL_START_FAILURE", failure),

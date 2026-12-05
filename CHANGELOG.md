@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **P0 unplug ownership:** retain active attachment and claim until bulk/EP0 retirement, interface release and device close succeed; defer safely on contention, refuse rebind/uninstall on failed close. No forced cancellation in client detach path. Host and native build verified; physical hotplug pending.
+
 - **7760112 follow-up smoke (2026-12-05):** flashed and passed 100-retune target (106/0 checkpoint, no reported gaps/losses/ring drops/USB errors), 4 x 16 KiB at 240 kS/s. Median 203.608 ms to first IQ, 116 timing rows. Extended soak and reception comparison remain open.
 
 - **Tab5 retune reliability checkpoint (2026-12-05):** driver `e2a8504` completed 10,000 target retunes (10,002 successful device counter, zero failed) with 4 x 16 KiB at 240 kS/s, natural drain, no reported USB errors, gaps, losses, ring drops or device faults. Host capture interrupted at 12:04 and reattached; at-8000 timing window (256 retunes) median 204.083 ms / max 218.161 ms to first IQ. Not a reception-equivalence or newer-revision certification. See [evidence and limitations](docs/RETUNE_USB_RELIABILITY.md).

@@ -176,3 +176,52 @@ folder; compact checkpoint archive docs/validation/tab5-retune-7760112-100-2026-
 in the driver repository. Next: extended 2,000 and 10,000 targets before
 smaller-geometry tests. Latest lifecycle review commit 708754f remains
 hardware untested.
+
+## P0.1 milestone A: retain active attachment through unplug/close (2026-12-05)
+
+High severity source findings: disconnect could close after EP0 acquisition
+failed or bulk ownership remained; interface release status was discarded;
+active attachment close failure discarded its pointer and logical claim;
+uninstall and select-device did not check close success.
+
+The client now retries on ordinary event passes, with nonblocking API and
+EP0 admission, no halt/flush/clear on disconnect, zero live bulk/control
+ownership required, and nonblocking control mutex acquisition. Failed
+interface release retains the interface claim. Failed device close retains
+the attachment pointer/address/logical claim. No IDLE, rescan or disconnected
+event until actual close succeeds. Uninstall retains handle on close failure;
+select-device returns BUSY rather than rebinding. Client stops new probing
+after destruction begins. Destroying flag is atomic.
+
+If the HCD never returns ownership, teardown stays pending and FAULT rather
+than guessing it is safe. This intentionally trades availability for safety.
+The probe-only deferred close array, concurrent probe/hub operations,
+public stop admission and control callback semaphore retirement remain
+separate audit items; no claim of fully race-free teardown or physical
+hotplug recovery. No new API, no tuner change, no physical device accessed.
+
+Validation: 25/25 host suites, 44 actual start/disconnect checks and 25
+actual uninstall checks. Real close function and unplug admission extracted
+into the harness; platform USB calls mocked. Initial test compile used an
+undefined ESP_FAIL stub; corrected to driver USB error before final pass.
+Native ESP-IDF 5.5.4 benchmark builds, app 0x60a20 bytes (62% free);
+previous 0x60cf0, delta -720 bytes. No new dynamic allocations; RAM impact
+not measured on hardware. Environment warning about Python interpreter,
+no compiler warnings observed in captured incremental build. Logs:
+build/p0-lifecycle-config.log, build/p0-lifecycle-host-build.log,
+build/p0-lifecycle-host-tests.log, build/p0-lifecycle-idf.log.
+
+Run from checkout:
+```powershell
+cmake -S tests/host -B build/host-vs -G "Visual Studio 17 2022"
+cmake --build build/host-vs --config Debug --parallel 4
+ctest --test-dir build/host-vs -C Debug --output-on-failure | Tee-Object build/p0-lifecycle-host-tests.log
+& build/host-vs/Debug/esp_rtl_sdr_start_disconnect_tests.exe
+& build/host-vs/Debug/esp_rtl_sdr_actual_uninstall_tests.exe
+```
+Expect 25/25 and the check counts above. Native build follows the existing
+p4_retune_benchmark ESP-IDF instructions; build only, no flash in this session.
+Gemini: pin the exact later revision after the active soak ends. Test unplug
+while streaming, while retuning, during start/stop and repeated replug.
+Require no premature IDLE, no stale callback, no old device claim after
+successful retirement, successful rebind or explicit retained FAULT.

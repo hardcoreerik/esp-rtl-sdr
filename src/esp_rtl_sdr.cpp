@@ -345,7 +345,7 @@ struct esp_rtl_sdr_handle {
     uint32_t in_callback_depth = 0;
     /** Task currently inside emit_after_unlock; null if depth == 0. */
     TaskHandle_t callback_task = nullptr;
-    bool destroying = false;
+    std::atomic<bool> destroying{false};
 
     bool owns_host = false;
     bool host_installed = false;
@@ -929,20 +929,27 @@ static void retry_deferred_closes(esp_rtl_sdr_handle *h)
     xSemaphoreGive(h->ctrl_mutex);
 }
 
-static void close_opened_device(esp_rtl_sdr_handle *h)
+/* Active attachments retain their claim until close succeeds. Caller
+ * excludes streaming operations; never block the client event pump. */
+static bool close_opened_device(esp_rtl_sdr_handle *h)
 {
-    if (h == nullptr) {
-        return;
+    if (!h) return false;
+    if (!h->dev) return !h->iface_claimed && h->live_urbs == 0;
+    if (!h->client || !h->ctrl_mutex || h->live_urbs != 0 ||
+        h->ctrl_inflight || xSemaphoreTake(h->ctrl_mutex, 0) != pdTRUE) return false;
+    bool closed = false;
+    if (!h->ctrl_inflight && h->live_urbs == 0) {
+        if (h->iface_claimed &&
+            usb_host_interface_release(h->client, h->dev, 0) == ESP_OK)
+            h->iface_claimed = false;
+        if (!h->iface_claimed && usb_host_device_close(h->client, h->dev) == ESP_OK) {
+            h->dev = nullptr;
+            closed = true;
+        }
     }
+    xSemaphoreGive(h->ctrl_mutex);
+    if (!closed) return false;
     const uint8_t addr = h->open_addr;
-    if (h->iface_claimed && h->dev != nullptr && h->client != nullptr) {
-        usb_host_interface_release(h->client, h->dev, 0);
-        h->iface_claimed = false;
-    }
-    if (h->dev != nullptr && h->client != nullptr) {
-        close_device_safely(h, h->dev);
-        h->dev = nullptr;
-    }
     h->open_addr = 0;
     h->usb_parent_addr = 0;
     h->usb_hub_port = 0;
@@ -950,6 +957,7 @@ static void close_opened_device(esp_rtl_sdr_handle *h)
         rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
         session_unlock();
     }
+    return true;
 }
 
 /* Caller holds ctrl_mutex. */
@@ -3710,86 +3718,19 @@ static void host_lib_task_fn(void *arg)
     vTaskDelete(nullptr);
 }
 
-/* Time limits for releasing an unplugged device (all waits are bounded). */
-static constexpr uint32_t kUnplugWaitMs = 2000;      /* plus control_timeout_ms */
-static constexpr uint32_t kUnplugFlushMs = 1000;
-static constexpr uint32_t kUnplugFinalFlushMs = 1000;
 static constexpr uint32_t kEnumCheckEveryMs = 500;
-static constexpr uint32_t kRootPortOffMs = 300; /* VBUS stays off long enough for a device to drop fully */
+static constexpr uint32_t kRootPortOffMs = 300;
 
-/* Pump this handle's client events (bulk completions are delivered here) until the bulk URBs have come back
- * or ms have passed. */
-static void pump_until_bulk_idle(esp_rtl_sdr_handle *h, uint32_t ms)
-{
-    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
-    for (;;) {
-        if (h->live_urbs == 0 || !h->tasks_run) {
-            break;
-        }
-        if (static_cast<int32_t>(deadline - xTaskGetTickCount()) <= 0) {
-            break;
-        }
-        (void)usb_host_client_handle_events(h->client, 0);
-        vTaskDelay(pdMS_TO_TICKS(5));
-    }
-}
-
-/* Hand the bulk IN endpoint's queued transfers back to the host stack. */
-static void kick_bulk_endpoint(esp_rtl_sdr_handle *h)
-{
-    usb_host_endpoint_halt(h->dev, ESP_RTL_SDR_BULK_EP_IN);
-    usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
-    usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
-}
-
-/**
- * Get a disconnected device ready to be closed. Closing and releasing the interface refuse while transfers
- * are pending, and a retune, sideband write or stop on another task may be mid-sequence on h->dev, so first
- * claim the shared EP0 window and wait for the bulk URBs to come back (they complete NO_DEVICE and are not
- * resubmitted once device_gone is set). Every wait is bounded; if URBs still have not retired they are leaked on
- * purpose instead of freed under the host controller (free_bulk_pool() refuses while live_urbs > 0).
- * @return true if this task now owns the EP0 window and must release it after the close.
- */
+/* Detach is not proof of retirement. Pump events between attempts, never
+ * force cancellation or close while a previous owner can reach the device. */
 static bool release_after_unplug(esp_rtl_sdr_handle *h)
 {
-    bool owns_ep0 = false;
-    const auto try_take_ep0 = [&]() {
-        if (!owns_ep0) {
-            owns_ep0 = !h->ep0_sideband_busy.exchange(true);
-        }
-    };
-
-    /* Phase 1: wait for the URBs to come back on their own, taking the EP0 window as soon as it is free. */
-    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(kUnplugWaitMs + h->cfg.control_timeout_ms);
-    while (static_cast<int32_t>(deadline - xTaskGetTickCount()) > 0) {
-        try_take_ep0();
-        if (owns_ep0 && h->live_urbs == 0) {
-            return true;
-        }
-        (void)usb_host_client_handle_events(h->client, 0);
-        vTaskDelay(pdMS_TO_TICKS(5));
+    if (h->ep0_sideband_busy.exchange(true)) return false;
+    if (h->live_urbs != 0 || h->ctrl_inflight) {
+        h->ep0_sideband_busy = false;
+        return false;
     }
-    if (!owns_ep0) {
-        RTL_LOGW(h, "usb: device unplugged while another task still held the EP0 window");
-    }
-
-    /* Phase 2: push the endpoint's queue back to the host stack, twice, pumping events after each push. */
-    for (const uint32_t window_ms : {kUnplugFlushMs, kUnplugFinalFlushMs}) {
-        if (h->live_urbs == 0 || h->dev == nullptr) {
-            break;
-        }
-        RTL_LOGW(h, "usb: unplugged with %u bulk URBs outstanding, flushing the endpoint",
-                 static_cast<unsigned>(h->live_urbs));
-        kick_bulk_endpoint(h);
-        pump_until_bulk_idle(h, window_ms);
-    }
-
-    /* Phase 3: whatever is still out will not return; closing proceeds and the pool is kept (not freed). */
-    if (h->live_urbs > 0) {
-        RTL_LOGW(h, "usb: %u bulk URBs did not return after the unplug; keeping them allocated and closing",
-                 static_cast<unsigned>(h->live_urbs));
-    }
-    return owns_ep0;
+    return true;
 }
 
 /**
@@ -3860,39 +3801,28 @@ static void recover_failed_enumeration(esp_rtl_sdr_handle *h)
 static bool complete_pending_disconnect(esp_rtl_sdr_handle *h)
 {
     HandleLock admission(h, 0);
-    if (!admission.ok() || !h->device_gone ||
-        h->start_inflight.load(std::memory_order_acquire)) {
-        return false;
-    }
-    // A new start rejects device_gone while the client closes this attachment.
-    admission.release();
-    RTL_LOGW(h, "usb disconnected profile=%s addr=%u (other handles unaffected)",
-             rtl_profile_name(h->profile), static_cast<unsigned>(h->open_addr));
+    if (!admission.ok() || !h->device_gone || h->destroying ||
+        h->start_inflight.load(std::memory_order_acquire)) return false;
     h->streaming = false;
-    const bool ep0_held = release_after_unplug(h);
-    close_opened_device(h);
-    /* Only now: other tasks keep seeing device_gone until h->dev is closed. */
-    HandleLock final_lock(h, 0);
-    if (!final_lock.ok()) {
-        if (ep0_held) h->ep0_sideband_busy = false;
+    h->state = ESP_RTL_SDR_STATE_FAULT;
+    if (!release_after_unplug(h)) return false;
+    if (!close_opened_device(h)) {
+        h->ep0_sideband_busy = false;
         return false;
     }
+    RTL_LOGW(h, "usb disconnected: attachment ownership retired");
     clear_profile_runtime_state(h);
     h->info = {};
     h->info.present = false;
     h->state = ESP_RTL_SDR_STATE_IDLE;
     h->device_gone.store(false, std::memory_order_release);
-    if (ep0_held) {
-        h->ep0_sideband_busy = false;
-    }
+    h->ep0_sideband_busy = false;
     const uint8_t rescan = 0;
     (void)xQueueSend(h->probe_q, &rescan, 0);
     esp_rtl_sdr_event_cb_t cb = h->cfg.event_cb;
     void *ctx = h->cfg.event_ctx;
-    final_lock.release();
-    if (cb) {
-        emit_after_unlock(h, ESP_RTL_SDR_EVT_DISCONNECTED, nullptr, cb, ctx);
-    }
+    admission.release();
+    if (cb) emit_after_unlock(h, ESP_RTL_SDR_EVT_DISCONNECTED, nullptr, cb, ctx);
     return true;
 }
 
@@ -3903,6 +3833,7 @@ static void client_task_fn(void *arg)
     while (h->tasks_run) {
         usb_host_client_handle_events(h->client, pdMS_TO_TICKS(20));
         retry_deferred_closes(h);
+        if (h->destroying) continue;
         recover_failed_enumeration(h);
         (void)complete_pending_disconnect(h);
         uint8_t addr = 0;
@@ -4300,7 +4231,7 @@ esp_err_t esp_rtl_sdr_uninstall(esp_rtl_sdr_handle_t handle)
     }
     handle->bias_kept_across_stop = false;
     rtl_profile_clear_bias_request(handle->bias_tee_want);
-    close_opened_device(handle);
+    if (!close_opened_device(handle)) return retain(ESP_ERR_INVALID_STATE);
     retry_deferred_closes(handle);
     for (auto dev : handle->deferred_close) {
         if (dev != nullptr) return retain(ESP_ERR_INVALID_STATE);
@@ -5819,7 +5750,11 @@ esp_err_t esp_rtl_sdr_select_device(esp_rtl_sdr_handle_t handle, size_t index)
             return ESP_OK;
         }
         if (handle->dev != nullptr) {
-            close_opened_device(handle);
+            if (handle->device_gone || handle->start_inflight ||
+                handle->ep0_sideband_busy || !close_opened_device(handle)) {
+                set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+                return ESP_RTL_SDR_ERR_BUSY;
+            }
             clear_profile_runtime_state(handle);
             handle->info = {};
             handle->info.present = false;
@@ -5890,7 +5825,11 @@ esp_err_t esp_rtl_sdr_select_device_serial(esp_rtl_sdr_handle_t handle, const ch
             return ESP_OK;
         }
         if (handle->dev != nullptr) {
-            close_opened_device(handle);
+            if (handle->device_gone || handle->start_inflight ||
+                handle->ep0_sideband_busy || !close_opened_device(handle)) {
+                set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+                return ESP_RTL_SDR_ERR_BUSY;
+            }
             clear_profile_runtime_state(handle);
             handle->info = {};
             handle->info.present = false;

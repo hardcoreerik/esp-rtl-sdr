@@ -225,3 +225,28 @@ Gemini: pin the exact later revision after the active soak ends. Test unplug
 while streaming, while retuning, during start/stop and repeated replug.
 Require no premature IDLE, no stale callback, no old device claim after
 successful retirement, successful rebind or explicit retained FAULT.
+
+## 7760112 extended receive-only ladder (2026-12-05)
+
+Gemini's completed logs were read independently; no serial or hardware access
+by the documenting session. Same metadata/grace/guard configuration, 240 kS/s,
+four transfers, interval 280. Source: F:/Ai/OrcSDR-Temp/drv-rel-2026-12-05/.
+Exact final checkpoints and hashes in docs/validation/tab5-retune-7760112-ladder-2026-12-05.json.
+No newer driver revision qualified by these runs.
+
+| Bytes/URB | Target | Device successes/failures | PASS time Pacific | Median first IQ ms | P95 ms | Max ms | Median drain ms | Internal free B | Worker busy per mille |
+|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 16384 | 10000 | 10002/0 | 14:21:20 | 204.319 | 209.808 | 218.060 | 123.964 | 33855 | 311 |
+| 8192 | 2000 | 2003/0 | 14:35:11 | 124.408 | 139.539 | 141.698 | 66.963 | 33831 | 364 |
+| 4096 | 2000 | 2021/0 | 14:47:35 | 84.380 | 93.373 | 102.333 | 25.977 | 33875 | 420 |
+
+All three report zero failed retunes, gaps, losses, ring drops, wrong rate,
+failed controls, USB errors, known loss, and acquisition gate losses at
+the final checkpoint; runner error-pattern map empty. These are reported
+counters and captured runner patterns, not proof of loss-free RF.
+The timing windows are the last 256 retunes, not full-run latency distributions.
+The original e2a8504 host interruption remains disclosed above; no similar
+interruption is indicated by these three final records. 4 KiB first-IQ
+median is 58.7% lower than 16 KiB on 7760112, with increased worker busy
+(311 to 420 per mille). No reception-equivalence claim, no production default
+change, and no smaller-geometry 10,000-retune qualification yet.

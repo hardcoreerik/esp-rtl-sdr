@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **7760112 hardware ladder:** 10,000 target on 4 x 16 KiB (10002/0), 2,000 on 4 x 8 KiB (2003/0) and 4 x 4 KiB (2021/0), zero reported USB errors/gaps/loss/ring drops. Median first IQ 204.319/124.408/84.380 ms respectively (256-retune windows). Reception equivalence and newer revisions remain unqualified. See docs/RETUNE_USB_RELIABILITY.md.
+
 - **P0 transport outcomes:** structured completion, submission, retirement and recovery counters plus latched bulk fault classification. Atomic recovery counters. Rebuild against the extended progress header; 27 host suites and native build pass.
 
 - **P0 recovery metadata:** require FIFO reset and a new discontinuity-marked recovery epoch before tagged acquisition resumes; retain tuning generation and rearm configured guard. Fail closed on uncertain configuration, reset failure or detach. 27 host suites and native build pass.

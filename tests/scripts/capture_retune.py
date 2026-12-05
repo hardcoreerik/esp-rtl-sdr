@@ -15,12 +15,13 @@ def main():
     p.add_argument("--fb",type=int,required=True)
     p.add_argument("--hops",type=int,default=100)
     p.add_argument("--grace",type=int,default=0)
+    p.add_argument("--guard",type=int,default=0,help="application-selected settling guard in microseconds")
     p.add_argument("--tones",type=int,nargs=2)
     p.add_argument("--trace",action="store_true")
     p.add_argument("--timeout",type=float,default=600)
     p.add_argument("--log",type=Path)
     a=p.parse_args()
-    if not 1<=a.hops<=10000 or not 0<=a.grace<=800 or a.timeout<=0:
+    if not 1<=a.hops<=10000 or not 0<=a.grace<=800 or not 0<=a.guard<=1000000 or a.timeout<=0:
         p.error("invalid hops/grace/timeout")
     path=a.log or Path("retune-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".log")
     args=f"RUN {a.rate} {a.bytes} {a.count} {a.fa} {a.fb} {a.hops}"
@@ -41,6 +42,7 @@ def main():
             port.flush()
         send("TRACE ON" if a.trace else "TRACE OFF")
         send(f"GRACE {a.grace}")
+        send(f"GUARD {a.guard}")
         send(args)
         deadline=time.monotonic()+a.timeout
         pending=b""

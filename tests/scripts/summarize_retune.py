@@ -44,7 +44,7 @@ def main():
                     int(end.get("completed","-1"))==expected and len(rows)==len(good)==expected and
                     [int(r["i"]) for r in rows]==list(range(expected)))
             print(f"{p}: {cfg} rows={len(rows)} successful={len(good)} status={'PASS' if passed else 'FAIL/INCOMPLETE'}")
-            for key in ("control_us","metadata_us","rf_us"):
+            for key in ("control_us","metadata_us","guard_passed_us","rf_us"):
                 print(" ",key,summarize([int(r[key]) for r in good if int(r.get(key,-1))>=0]))
             bad+=not passed
         if not found:

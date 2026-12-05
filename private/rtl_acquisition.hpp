@@ -62,8 +62,15 @@ class Timeline {
     bool alignment_uncertain_ = false;
 public:
     bool begin(uint64_t receiver, uint32_t frequency, uint32_t requested, uint32_t programmed,
-               int32_t ppm, uint32_t reason) {
+               int32_t ppm, uint32_t reason, uint32_t guard_us = 0,
+               const esp_rtl_sdr_retune_timing_t *timing = nullptr) {
         if (exhausted_ || !advance(state_.epoch, 1)) { exhausted_ = true; return false; }
+        if (state_.tuning_generation == 0 || (reason & (ESP_RTL_SDR_ACQ_START | ESP_RTL_SDR_ACQ_RETUNE | ESP_RTL_SDR_ACQ_CONTROL_FAILED))) {
+            if (!advance(state_.tuning_generation, 1)) { exhausted_=true; return false; }
+        }
+        state_.retune_timing = timing ? *timing : esp_rtl_sdr_retune_timing_t{};
+        state_.retune_timing.first_observed_us = 0;
+        state_.settling_guard_samples = 0;
         state_.struct_size = sizeof(state_);
         state_.receiver_id = receiver;
         state_.center_frequency_hz = frequency;
@@ -73,6 +80,8 @@ public:
         const uint32_t realized = resampler_realized_ratio(state_.resampler_ratio_register);
         state_.programmed_rate_millisps = realized ? ((uint64_t(ESP_RTL_SDR_XTAL_HZ)<<22)*1000)/realized : 0;
         state_.frequency_correction_ppm = ppm;
+        if (frequency && guard_us && guard_us <= 1000000 && state_.programmed_rate_millisps)
+            state_.settling_guard_samples = (state_.programmed_rate_millisps * guard_us + 999999999ull)/1000000000ull;
         // Physical continuity between epochs is unknown; never invent a sample count.
         state_.unknown_gap_count = state_.epoch > 1 ? 1 : 0;
         state_.flags = reason;
@@ -83,6 +92,7 @@ public:
     void interrupt(uint32_t reason) {
         if (!advance(state_.unknown_gap_count, 1)) exhausted_ = true;
         state_.flags |= reason;
+        if (reason & (ESP_RTL_SDR_ACQ_USB_ERROR | ESP_RTL_SDR_ACQ_DISCONNECTED)) state_.settling_guard_samples=0;
     }
     void discard(uint32_t reason) { state_.flags |= reason; }
     esp_rtl_sdr_sample_meta_t observe(size_t bytes, int64_t timestamp) {
@@ -96,12 +106,20 @@ public:
         if (bytes & 1) alignment_uncertain_ = true;
         if (alignment_uncertain_) {
             out.sample_count=0;
-            out.flags |= ESP_RTL_SDR_ACQ_SHORT_TRANSFER | ESP_RTL_SDR_ACQ_UNKNOWN_LOSS;
+            out.flags |= ESP_RTL_SDR_ACQ_SHORT_TRANSFER | ESP_RTL_SDR_ACQ_UNKNOWN_LOSS | ESP_RTL_SDR_ACQ_SETTLING_UNKNOWN;
             return out;
         }
         if (exhausted_ || !advance(position_, out.sample_count)) {
             exhausted_ = true; out.sample_count = 0;
         }
+        if (out.sample_count && state_.retune_timing.apply_started_us && !state_.retune_timing.first_observed_us)
+            state_.retune_timing.first_observed_us=timestamp;
+        out.retune_timing=state_.retune_timing;
+        if (!out.center_frequency_hz || !out.settling_guard_samples || !out.sample_count)
+            out.flags |= ESP_RTL_SDR_ACQ_SETTLING_UNKNOWN;
+        else if (out.block_sample_index < out.settling_guard_samples)
+            out.flags |= ESP_RTL_SDR_ACQ_SETTLING;
+        else out.flags |= ESP_RTL_SDR_ACQ_GUARD_PASSED;
         return out;
     }
     uint64_t epoch() const { return state_.epoch; }
@@ -109,9 +127,16 @@ public:
 
 class Cursor {
     uint64_t epoch_ = 0, end_ = 0, unknown_ = 0;
+    bool delivered_guard_passed_ = false;
 public:
     esp_rtl_sdr_sample_meta_t deliver(esp_rtl_sdr_sample_meta_t out, uint32_t samples) {
         const bool changed = epoch_ != out.epoch;
+        if (changed) delivered_guard_passed_ = false;
+        out.flags &= ~ESP_RTL_SDR_ACQ_FIRST_GUARD_PASSED;
+        if ((out.flags & ESP_RTL_SDR_ACQ_GUARD_PASSED) && !delivered_guard_passed_ && samples) {
+            out.flags |= ESP_RTL_SDR_ACQ_FIRST_GUARD_PASSED;
+            delivered_guard_passed_ = true;
+        }
         out.flags &= ~(ESP_RTL_SDR_ACQ_KNOWN_LOSS | ESP_RTL_SDR_ACQ_UNKNOWN_LOSS);
         out.known_lost_samples = out.sample_index >= (changed ? 0 : end_)
             ? out.sample_index - (changed ? 0 : end_) : 0;

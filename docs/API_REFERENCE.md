@@ -1849,3 +1849,7 @@ The driver logs shrinkage and approximate buffering duration. Explicit sizes
 are tried unchanged and return `ESP_ERR_NO_MEM` on failure. CALLBACK does not
 allocate a pull ring; READ and BOTH do. USB DMA buffers still use IDF's allocator
 and capability/cache rules; this change does not move DMA memory into PSRAM.
+
+### Experimental scanner acquisition metadata
+
+See [Scanner acquisition contract](SCANNER_ACQUISITION_CONTRACT.md) for esp_rtl_sdr_retune_timing_t, tuning_generation, settling_guard_us and the guard flags. These structures require consumers to rebuild against the same header. Guard-passed is not a physical RF-validity assertion.

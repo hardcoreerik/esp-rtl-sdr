@@ -20,6 +20,24 @@ extern "C" {
 #define ESP_RTL_SDR_ACQ_QUEUE_STARVE   (1u << 11)
 #define ESP_RTL_SDR_ACQ_PULL_OVERRUN   (1u << 12)
 #define ESP_RTL_SDR_ACQ_META_OVERRUN   (1u << 13)
+#define ESP_RTL_SDR_ACQ_SETTLING       (1u << 14) /**< Whole block intersects configured guard. */
+#define ESP_RTL_SDR_ACQ_GUARD_PASSED   (1u << 15) /**< Entire original block is beyond configured guard; not RF proof. */
+#define ESP_RTL_SDR_ACQ_FIRST_GUARD_PASSED (1u << 16) /**< First such delivery per consumer/epoch. */
+#define ESP_RTL_SDR_ACQ_SETTLING_UNKNOWN (1u << 17) /**< No guard or uncertain configuration/alignment. */
+
+/** Monotonic host timestamps (us), zero = unavailable. Combined bandwidth path
+ * includes tuner and frontend in tuner_done_us. Resume denotes intent before
+ * first USB submission, not completion of all submissions. */
+typedef struct {
+    int64_t apply_started_us;
+    int64_t transfers_drained_us;
+    int64_t tuner_done_us;
+    int64_t frontend_done_us;
+    int64_t fifo_done_us;
+    int64_t resume_requested_us;
+    int64_t first_observed_us;
+    bool combined_bandwidth;
+} esp_rtl_sdr_retune_timing_t;
 
 /** All values describe the observed USB block, including on a partial read. */
 typedef struct {
@@ -41,6 +59,7 @@ typedef struct {
     bool clock_estimate_valid; /**< Application-supplied estimate, never learned from USB arrival times. */
     int32_t sample_clock_error_ppb; /**< Actual rate / programmed rate - 1; +/-1000000 ppb allowed. */
     uint32_t clock_uncertainty_ppb; /**< Application-supplied bound; 0 = unquantified, not perfect accuracy. */
+    uint32_t settling_guard_us; /**< 0 = unknown; 1..1000000 = application-selected conservative observed-sample guard after each epoch. */
 } esp_rtl_sdr_acquisition_config_t;
 
 typedef struct {
@@ -66,6 +85,9 @@ typedef struct {
     uint8_t device_id;
     uint8_t usb_addr;
     esp_rtl_sdr_iq_quality_t quality;
+    uint64_t tuning_generation; /**< Start/retune/uncertain configuration generation; sideband-only certain epochs retain it. */
+    uint64_t settling_guard_samples; /**< Observed pairs to exclude, rounded up from programmed nominal rate. */
+    esp_rtl_sdr_retune_timing_t retune_timing; /**< Only associated with the retune epoch; no guessed request timestamps. */
 } esp_rtl_sdr_sample_meta_t;
 
 /** EVT_IQ_BLOCK_EX payload. Both pointers are borrowed until callback returns. */

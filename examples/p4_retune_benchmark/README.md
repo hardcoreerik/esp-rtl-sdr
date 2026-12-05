@@ -54,3 +54,9 @@ Reserve an idle board and reset into BENCH READY. From the repo root with pyseri
     python tests/scripts/summarize_retune.py retune-baseline.log
 
 Reset before the next configuration. Repeat with --grace 5 and a different log name only after the natural-drain baseline passes. Start with 10 hops and inspect USB errors and cleanup before long tests. Log files default to the working directory and never overwrite existing logs. The script does not flash, reset intentionally, transmit or acquire the cooperative hardware lock for you.
+
+### Scanner metadata and settling guard
+
+Send GUARD 10000 before RUN to exercise an example 10 ms observed-sample exclusion guard. This value is a lab input, not a validated default. GUARD 0 disables it (settling unknown). The benchmark checks generation advancement and ordered phase timestamps, emits BENCH PHASE and reports guard_passed_us separately from the conducted RF witness. The capture utility supports --guard 10000. See ../../docs/SCANNER_ACQUISITION_CONTRACT.md.
+
+Single-receiver higher-rate retune tests: use RUN 2560000 16384 6 453000000 453012500 10 and RUN 3200000 16384 6 453000000 453012500 10 after baseline passes. These are retune tests, not sustained throughput or loss-free certification.

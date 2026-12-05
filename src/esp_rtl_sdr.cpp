@@ -2214,7 +2214,8 @@ static esp_err_t run_acquisition_fifo_reset(esp_rtl_sdr_handle *h)
     return run_records(h, &kRtlInitTransfers[count-2], 2);
 }
 
-static bool acquisition_epoch(esp_rtl_sdr_handle *h, uint32_t reason, bool certain = true)
+static bool acquisition_epoch(esp_rtl_sdr_handle *h, uint32_t reason, bool certain = true,
+                              const esp_rtl_sdr_retune_timing_t *timing = nullptr)
 {
     auto *a = h->acquisition;
     if (!a) return true;
@@ -2222,7 +2223,8 @@ static bool acquisition_epoch(esp_rtl_sdr_handle *h, uint32_t reason, bool certa
     a->configuration_certain = certain;
     if (!certain) reason |= ESP_RTL_SDR_ACQ_CONTROL_FAILED;
     const bool ok = a->timeline.begin(a->receiver_id, certain ? h->frequency_hz : 0,
-                                     a->requested_rate, h->sample_rate_sps, h->freq_correction_ppm, reason);
+                                     a->requested_rate, h->sample_rate_sps, h->freq_correction_ppm, reason,
+                                     h->acquisition_config.settling_guard_us, timing);
     portEXIT_CRITICAL(&a->mux);
     if (!ok) { h->streaming = false; h->state = ESP_RTL_SDR_STATE_FAULT; }
     return ok;
@@ -2728,7 +2730,12 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h)
         }
     }
 
-    acquisition_epoch(h, err == ESP_OK ? ESP_RTL_SDR_ACQ_RETUNE : ESP_RTL_SDR_ACQ_CONTROL_FAILED, err == ESP_OK);
+    esp_rtl_sdr_retune_timing_t timing{};
+    timing.apply_started_us=t_rt0; timing.transfers_drained_us=t_drained;
+    timing.tuner_done_us=t_tuned; timing.frontend_done_us=t_frontend; timing.fifo_done_us=t_fifo;
+    timing.combined_bandwidth=measured_bw;
+    timing.resume_requested_us=h->state != ESP_RTL_SDR_STATE_FAULT ? esp_timer_get_time() : 0;
+    acquisition_epoch(h, err == ESP_OK ? ESP_RTL_SDR_ACQ_RETUNE : ESP_RTL_SDR_ACQ_CONTROL_FAILED, err == ESP_OK, &timing);
     if (h->state != ESP_RTL_SDR_STATE_FAULT) bulk_resume(h);
     const int64_t t_resumed = esp_timer_get_time();
     RTL_LOGD(h, "retune phases us: drain=%lld tune=%lld frontend=%lld fifo=%lld resume=%lld total=%lld combined_bw=%d result=%d",
@@ -5199,7 +5206,8 @@ esp_err_t esp_rtl_sdr_configure_acquisition(esp_rtl_sdr_handle_t handle,
                                          const esp_rtl_sdr_acquisition_config_t *config)
 {
     if (!config || config->struct_size != sizeof(*config) || config->quality_stride_pairs > 256 ||
-        config->sample_clock_error_ppb < -1000000 || config->sample_clock_error_ppb > 1000000)
+        config->sample_clock_error_ppb < -1000000 || config->sample_clock_error_ppb > 1000000 ||
+        config->settling_guard_us > 1000000)
         return ESP_ERR_INVALID_ARG;
     if (!handle_ok(handle)) return ESP_RTL_SDR_ERR_STALE_HANDLE;
     HandleLock lk(handle);

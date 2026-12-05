@@ -54,5 +54,23 @@ int main() {
     check(malformed.observe(4,2).sample_count==0);
     check(malformed.begin(9,100000000,960000,960000,0,ESP_RTL_SDR_ACQ_START));
     check(malformed.observe(4,3).sample_count==2);
+    rtl_acq::Timeline guard; rtl_acq::Cursor gc, other;
+    esp_rtl_sdr_retune_timing_t timing{}; timing.apply_started_us=10; timing.resume_requested_us=90;
+    check(guard.begin(5,453000000,240000,240000,0,ESP_RTL_SDR_ACQ_RETUNE,10000,&timing));
+    auto g0=guard.observe(4096,100); auto g1=guard.observe(4096,110); auto g2=guard.observe(4096,120);
+    check(g0.tuning_generation==1 && g0.settling_guard_samples==2400 && (g0.flags & ESP_RTL_SDR_ACQ_SETTLING));
+    check((g1.flags & ESP_RTL_SDR_ACQ_SETTLING) && !(g1.flags & ESP_RTL_SDR_ACQ_GUARD_PASSED));
+    check((g2.flags & ESP_RTL_SDR_ACQ_GUARD_PASSED) && g2.retune_timing.first_observed_us==100);
+    check(gc.deliver(g2,2).flags & ESP_RTL_SDR_ACQ_FIRST_GUARD_PASSED);
+    check(!(gc.deliver(g2,2).flags & ESP_RTL_SDR_ACQ_FIRST_GUARD_PASSED));
+    check(other.deliver(g2,2).flags & ESP_RTL_SDR_ACQ_FIRST_GUARD_PASSED);
+    guard.interrupt(ESP_RTL_SDR_ACQ_USB_ERROR);
+    check(guard.observe(4096,130).flags & ESP_RTL_SDR_ACQ_SETTLING_UNKNOWN);
+    check(guard.begin(5,453000000,240000,240000,0,ESP_RTL_SDR_ACQ_CONTROL));
+    auto g3=guard.observe(4096,140); check(g3.tuning_generation==1 && g3.retune_timing.apply_started_us==0 && (g3.flags & ESP_RTL_SDR_ACQ_SETTLING_UNKNOWN));
+    check(guard.begin(5,453012500,240000,240000,0,ESP_RTL_SDR_ACQ_RETUNE));
+    check(guard.observe(4096,150).tuning_generation==2);
+    check(guard.begin(5,0,240000,240000,0,ESP_RTL_SDR_ACQ_CONTROL_FAILED,10000));
+    auto g4=guard.observe(4096,160); check(g4.tuning_generation==3 && (g4.flags & ESP_RTL_SDR_ACQ_SETTLING_UNKNOWN));
     std::printf("acquisition failures=%d\n",failures); return failures?1:0;
 }

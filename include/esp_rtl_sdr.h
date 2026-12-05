@@ -901,6 +901,49 @@ esp_err_t esp_rtl_sdr_get_device_info(esp_rtl_sdr_handle_t handle,
 esp_err_t esp_rtl_sdr_get_metrics(esp_rtl_sdr_handle_t handle,
                                      esp_rtl_sdr_metrics_t *out_metrics);
 
+/** Watchdog observation; not RF lock or sample continuity proof. */
+typedef enum {
+    ESP_RTL_SDR_PROGRESS_IDLE = 0,
+    ESP_RTL_SDR_PROGRESS_TRANSITION,
+    ESP_RTL_SDR_PROGRESS_RECOVERING,
+    ESP_RTL_SDR_PROGRESS_DETACHED,
+    ESP_RTL_SDR_PROGRESS_WAITING,
+    ESP_RTL_SDR_PROGRESS_HEALTHY,
+    ESP_RTL_SDR_PROGRESS_BACKPRESSURE,
+    ESP_RTL_SDR_PROGRESS_NO_CONSUMER,
+    ESP_RTL_SDR_PROGRESS_FAULT,
+} esp_rtl_sdr_progress_state_t;
+
+typedef enum {
+    ESP_RTL_SDR_PROGRESS_FAULT_NONE = 0,
+    ESP_RTL_SDR_PROGRESS_FAULT_NO_URBS,
+    ESP_RTL_SDR_PROGRESS_FAULT_NO_COMPLETION,
+    ESP_RTL_SDR_PROGRESS_FAULT_NO_IQ,
+} esp_rtl_sdr_progress_fault_t;
+
+/** Independently sampled progress counters since stream start. Milliseconds
+ * are boot-relative modulo 2^32; count zero means timestamp unavailable.
+ * Pull publish means accepted into ring, not application read. Callback
+ * return means delivery path returned, not that application decoded IQ.
+ * Fault reason is latched until next start; NONE can coexist with a
+ * non-watchdog driver FAULT. Snapshot is diagnostic, not transactional. */
+typedef struct {
+    size_t struct_size;
+    esp_rtl_sdr_progress_state_t status;
+    esp_rtl_sdr_progress_fault_t watchdog_fault;
+    uint32_t observed_ms, last_poll_ms, watchdog_budget_ms, outstanding_urbs;
+    uint32_t submit_count, last_submit_ms;
+    uint32_t completion_count, last_completion_ms;
+    uint32_t iq_count, last_iq_ms;
+    uint32_t pull_publish_count, last_pull_publish_ms;
+    uint32_t callback_return_count, last_callback_return_ms;
+    bool control_inflight, transition_active;
+} esp_rtl_sdr_progress_t;
+
+/** Set struct_size=sizeof(*out) before calling. No allocation. */
+esp_err_t esp_rtl_sdr_get_progress(esp_rtl_sdr_handle_t handle,
+                                  esp_rtl_sdr_progress_t *out);
+
 /* -------------------------------------------------------------------------- */
 /* Streaming                                                                  */
 /* -------------------------------------------------------------------------- */

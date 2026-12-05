@@ -1861,3 +1861,33 @@ esp_rtl_sdr_set_sample_rate_live(handle, sample_rate_sps) changes an active stre
 ### Retune drain reliability policy
 
 The retune_drain_grace_ms field is now a diagnostic threshold, not cancellation authorization. Normal retunes, live rate changes and sideband controls wait for natural completion up to 800 ms. See [retune USB reliability](RETUNE_USB_RELIABILITY.md).
+
+### Acquisition progress watchdog (P0)
+
+Use esp_rtl_sdr_get_progress() with esp_rtl_sdr_progress_t and set struct_size
+to sizeof the output. esp_rtl_sdr_progress_state_t distinguishes idle,
+transition, recovering, detached, waiting, healthy, backpressure,
+no consumer and fault. esp_rtl_sdr_progress_fault_t latches no outstanding
+URBs, no USB completions, or no nonempty IQ completions until next start.
+Counters and boot-relative millisecond timestamps are independent snapshots,
+not transactional; count zero means unavailable. Subtract timestamps modulo
+2^32 for short intervals. last_poll_ms lets applications detect stale polling.
+
+The steady-state deadline is max(2000 ms, four full transfer pools at the
+configured rate plus 500 ms). Deliberate drain/start/stop/recovery suppress
+faulting and rearm the deadline. The watchdog does not cancel, clear, reset,
+or resubmit transfers. It marks FAULT and stops further resubmission.
+Delivery backpressure and absent consumers are diagnostic, not USB faults.
+Pull publish does not prove app read, callback return does not prove decode,
+and nonempty IQ does not prove guard-passed RF or continuous samples.
+Repeated transitions can defer stall detection; blocked workers/API admission
+can defer polling. Hardware scheduling and false-positive testing remain open.
+
+```c
+esp_rtl_sdr_progress_t p = {0};
+p.struct_size = sizeof(p);
+esp_err_t err = esp_rtl_sdr_get_progress(handle, &p);
+```
+
+No changes to existing public struct layouts. Rebuild with the new header
+to use the additional API. No serial command is added by this driver API.

@@ -174,3 +174,31 @@ device-gone during a temporary probe before active publication, multi-handle
 probe/claim interleavings, lifecycle admission and state synchronization.
 Gemini should verify fresh enumeration, multiple replug cycles, delayed
 EP0 completion and close retry, with no orphaned handle or double claim.
+
+## P0.2/P0.3 milestone: steady-state watchdog and structured progress
+
+Track accepted USB submissions, completion callbacks, nonempty IQ, pull
+publication and callback delivery return independently with atomic counters
+and monotonic millisecond stamps. State and streaming flags are atomic.
+Both workers attempt nonblocking watchdog admission. EP0/transition
+ownership suppresses faults and rearms; steady-state no URBs/no completions/
+no IQ latch FAULT, retaining submitted ownership. Backpressure is not
+classified as a USB failure. New esp_rtl_sdr_get_progress API exposes
+state, reason, counters, last timestamps, deadline and outstanding URBs.
+
+27/27 host suites and 29 actual watchdog checks pass; native ESP-IDF 5.5.4
+benchmark 0x61240 bytes (397888, 62% partition free), +2432 bytes versus
+03efc0f. No dynamic allocation introduced; per-handle atomic tracker adds
+storage and per-completion accounting; physical CPU/RAM cost unmeasured.
+Existing drain harness extraction initially included the new watchdog and
+failed to compile; corrected extraction before full pass.
+Logs build/p0-progress-host-build.log, build/p0-progress-host-tests.log,
+build/p0-progress-idf.log. Run standard host build/ctest and
+build/host-vs/Debug/esp_rtl_sdr_progress_tests.exe for 29 checks.
+
+No physical hardware accessed. Repeated deliberate transitions can defer
+detection; counters track transport, not valid RF or application reads.
+Polling can be deferred by contention. Further diagnostic fault context,
+lifecycle admission, recovery metadata and hardware false-positive tests
+remain open. Gemini should measure unchanged soak workload and deliberate
+stall/consumer backpressure separately on the exact pinned revision.

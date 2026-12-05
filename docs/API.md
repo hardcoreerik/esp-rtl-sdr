@@ -280,3 +280,11 @@ differences from physical acceptance and future proposals.
 ### Pending USB close
 
 A failed close retains device ownership. Temporary probe opens are blocked until the retained close succeeds; hub power-cycle can return BUSY during this interval. Disconnect remains pending/FAULT until active attachment ownership retires and close succeeds. Do not start a replacement stream while teardown is pending.
+
+### Progress diagnostics
+
+The new esp_rtl_sdr_get_progress API reports acquisition transport progress
+separately from consumer delivery. See API_REFERENCE.md for the state,
+deadline and timestamp contract. Steady-state transport faults retain USB
+ownership; they do not authorize cancellation. No hard real-time watchdog
+guarantee or RF-validity guarantee is implied.

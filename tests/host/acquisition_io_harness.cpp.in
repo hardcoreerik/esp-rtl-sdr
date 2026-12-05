@@ -1,3 +1,4 @@
+#include "rtl_progress.hpp"
 #include "rtl_acquisition.hpp"
 #include <cstring>
 #include <cstdio>
@@ -8,6 +9,7 @@ using TickType_t = unsigned;
 using SemaphoreHandle_t = void *;
 struct AcquisitionRuntime { rtl_acq::Sidecar<2> sidecar; rtl_acq::Cursor read_cursor; uint32_t pull_pending_causes=0; uint64_t metadata_drop_bytes=0; };
 struct esp_rtl_sdr_handle {
+    rtl_progress::Tracker progress;
     uint8_t *pull_buf; size_t pull_cap;
     std::atomic<size_t> pull_w{0}, pull_r{0};
     void *pull_mux = reinterpret_cast<void *>(1), *pull_sem = nullptr;
@@ -28,6 +30,7 @@ static void xSemaphoreGive(void *) {}
 static bool handle_ok(esp_rtl_sdr_handle *h) { return h!=nullptr; }
 struct HandleLock { explicit HandleLock(esp_rtl_sdr_handle *) {} bool ok() { return true; } };
 static esp_err_t check_not_reentrant(esp_rtl_sdr_handle *) { return ESP_OK; }
+static uint32_t now_ms(){return 1;}
 // ACTUAL_IO_FUNCTIONS
 static int checks;
 #define CHECK(x) do { ++checks; if (!(x)) { std::printf("FAIL %d: %s\n", __LINE__, #x); return 1; } } while(0)

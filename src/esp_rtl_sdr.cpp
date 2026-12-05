@@ -33,6 +33,7 @@
 #include "usb/usb_host.h"
 
 #include "rtl_profile.hpp"
+#include "rtl_progress.hpp"
 #include "rtl_tuner.hpp"
 #include "e4000.hpp"
 #include "transfers_blog_v3.hpp"
@@ -337,7 +338,7 @@ struct esp_rtl_sdr_handle {
     RtlProfileId profile = RtlProfileId::Unknown;
     uint32_t device_caps = 0;
     esp_rtl_sdr_metrics_t metrics{};
-    esp_rtl_sdr_state_t state = ESP_RTL_SDR_STATE_UNINSTALLED;
+    std::atomic<esp_rtl_sdr_state_t> state{ESP_RTL_SDR_STATE_UNINSTALLED};
     esp_err_t last_error = ESP_OK;
     uint32_t frequency_hz = 0;
     uint32_t sample_rate_sps = 0;
@@ -391,7 +392,8 @@ struct esp_rtl_sdr_handle {
     usb_transfer_t **bulk = nullptr;
     uint32_t bulk_num = 0;
     uint32_t bulk_len = 0;
-    volatile bool streaming = false;
+    std::atomic<bool> streaming{false};
+    rtl_progress::Tracker progress;
     /** Live bulk URBs currently submitted (not yet completed without resubmit).
      * Free-pool gate: free_bulk_pool / stop / reset refuse while >0.
      * Atomic: submitters reserve ownership before handing the URB to USB;
@@ -2274,7 +2276,7 @@ static void bulk_resubmit_or_retire(esp_rtl_sdr_handle *h, usb_transfer_t *xfer)
     if (h->streaming && !h->pause_resubmit && !h->device_gone && !h->ep_stall_recover &&
         xfer->status == USB_TRANSFER_STATUS_COMPLETED) {
         const esp_err_t err = usb_host_transfer_submit(xfer);
-        if (err == ESP_OK) return; // same ownership, no count change
+        if (err == ESP_OK) { h->progress.submit.mark(now_ms()); return; } // same ownership
         RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery", esp_err_to_name(err));
         acquisition_interrupt(h, ESP_RTL_SDR_ACQ_USB_ERROR);
         h->ep_stall_recover = true;
@@ -2289,6 +2291,10 @@ static void bulk_cb(usb_transfer_t *xfer)
         return;
     }
 
+    const uint32_t progress_now = now_ms();
+    h->progress.completion.mark(progress_now);
+    if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes >= 2)
+        h->progress.iq.mark(progress_now);
     bulk_note_completion_error(h, xfer);
     esp_rtl_sdr_sample_meta_t observed{};
     if (h->acquisition) {
@@ -2508,6 +2514,73 @@ static void bulk_stream_fault(esp_rtl_sdr_handle *h, esp_err_t err, const char *
              static_cast<unsigned>(h->live_urbs));
 }
 
+/* Poll from both workers: client observes delivery backpressure, delivery
+ * can detect absence of USB events. Never wait on an owner or touch USB. */
+static void watchdog_poll(esp_rtl_sdr_handle *h)
+{
+    HandleLock lk(h, 0);
+    if (!lk.ok() || h->destroying) return;
+    auto &p = h->progress;
+    const uint32_t now = now_ms();
+    p.last_poll_ms = now;
+    const auto suppress = [&](esp_rtl_sdr_progress_state_t status) {
+        p.status = status;
+        p.arm(now);
+    };
+    if (h->device_gone) { suppress(ESP_RTL_SDR_PROGRESS_DETACHED); return; }
+    if (h->state == ESP_RTL_SDR_STATE_FAULT) { p.status = ESP_RTL_SDR_PROGRESS_FAULT; return; }
+    if (h->start_inflight || h->state == ESP_RTL_SDR_STATE_STARTING ||
+        h->state == ESP_RTL_SDR_STATE_STOPPING) {
+        suppress(ESP_RTL_SDR_PROGRESS_TRANSITION); return;
+    }
+    if (!h->streaming || h->state != ESP_RTL_SDR_STATE_STREAMING) {
+        suppress(ESP_RTL_SDR_PROGRESS_IDLE); return;
+    }
+    if (h->ep_stall_recover) { suppress(ESP_RTL_SDR_PROGRESS_RECOVERING); return; }
+    if (h->pause_resubmit || h->ctrl_inflight || h->ep0_sideband_busy.exchange(true)) {
+        suppress(ESP_RTL_SDR_PROGRESS_TRANSITION); return;
+    }
+    // Own the EP0 window, not the USB transfers. No close/resume can pass it.
+    if (!h->streaming || h->device_gone || h->pause_resubmit ||
+        h->ep_stall_recover || h->ctrl_inflight) {
+        suppress(ESP_RTL_SDR_PROGRESS_TRANSITION);
+        h->ep0_sideband_busy = false;
+        return;
+    }
+    const uint32_t limit = rtl_progress::budget(h->bulk_len, h->bulk_num, h->sample_rate_sps);
+    p.budget_ms = limit;
+    const uint32_t anchor = p.arm_ms.load(std::memory_order_acquire);
+    const uint32_t iq_age = p.iq.age(now, anchor);
+    const uint32_t completion_age = p.completion.age(now, anchor);
+    const uint32_t live = h->live_urbs.load(std::memory_order_acquire);
+    auto fault = rtl_progress::fault_for(limit, completion_age, iq_age, live);
+    if (fault != ESP_RTL_SDR_PROGRESS_FAULT_NONE) {
+        // Re-sample immediately; a concurrent USB callback may have progressed.
+        const uint32_t again = now_ms();
+        fault = rtl_progress::fault_for(limit, p.completion.age(again, anchor),
+                                         p.iq.age(again, anchor), h->live_urbs.load());
+    }
+    if (fault != ESP_RTL_SDR_PROGRESS_FAULT_NONE && h->streaming &&
+        !h->device_gone && !h->ep_stall_recover && !h->ctrl_inflight) {
+        p.fault = fault;
+        p.status = ESP_RTL_SDR_PROGRESS_FAULT;
+        const char *reason = fault == ESP_RTL_SDR_PROGRESS_FAULT_NO_URBS ? "watchdog no URBs" :
+            fault == ESP_RTL_SDR_PROGRESS_FAULT_NO_COMPLETION ? "watchdog no USB completion" :
+            "watchdog no IQ in completions";
+        bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, reason);
+    } else {
+        const bool read = esp_rtl_sdr_delivery_mode_uses_read(h->cfg.delivery_mode);
+        const bool cb = h->cfg.event_cb && esp_rtl_sdr_delivery_mode_uses_callback_iq(h->cfg.delivery_mode);
+        if (!read && !cb) p.status = ESP_RTL_SDR_PROGRESS_NO_CONSUMER;
+        else if (limit && ((read && p.pull.age(now, anchor) >= limit) ||
+                           (cb && p.callback.age(now, anchor) >= limit)))
+            p.status = ESP_RTL_SDR_PROGRESS_BACKPRESSURE;
+        else if (iq_age == now - anchor) p.status = ESP_RTL_SDR_PROGRESS_WAITING;
+        else p.status = ESP_RTL_SDR_PROGRESS_HEALTHY;
+    }
+    h->ep0_sideband_busy = false;
+}
+
 /** Normal retunes/sideband controls must not cancel a healthy bulk pipe.
  * Short grace is a diagnostic threshold, not permission to halt it.
  * The original 800ms hard natural wait bounds the operation. */
@@ -2542,6 +2615,7 @@ static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
         bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume with outstanding URBs");
         return ESP_RTL_SDR_ERR_USB;
     }
+    h->progress.arm(now_ms());
     h->pause_resubmit = false;
     for (uint32_t i = 0; i < h->bulk_num; ++i) {
         if (!h->bulk[i] || !h->streaming || h->device_gone || h->ep_stall_recover) {
@@ -2562,6 +2636,7 @@ static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
             RTL_LOGE(h, "bulk resume submit index=%u result=%d", (unsigned)i, (int)err);
             return ESP_RTL_SDR_ERR_USB;
         }
+        h->progress.submit.mark(now_ms());
     }
     // A callback can retire the last submitted URB before submit returns.
     if (!h->streaming || h->device_gone || h->ep_stall_recover || h->live_urbs == 0) {
@@ -2866,6 +2941,7 @@ static void pull_ring_push(esp_rtl_sdr_handle *h, const uint8_t *data, size_t by
     /* Release: the copy above must be visible before the reader sees the
      * advanced write index. */
     h->pull_w.store((w + n) % h->pull_cap, std::memory_order_release);
+    h->progress.pull.mark(now_ms());
 
     const size_t used = pull_ring_used(h);
     if (used > h->metrics.ring_high_water) {
@@ -3037,6 +3113,7 @@ static void delivery_task_fn(void *arg)
 {
     auto *h = static_cast<esp_rtl_sdr_handle *>(arg);
     while (h->tasks_run) {
+        watchdog_poll(h);
         /* A halted bulk IN endpoint can only be cleared from a task. */
         if (!h->start_inflight.load(std::memory_order_acquire) &&
             h->streaming && h->ep_stall_recover && !h->pause_resubmit &&
@@ -3128,6 +3205,7 @@ static void delivery_task_fn(void *arg)
                     esp_rtl_sdr_iq_block_ex_t extended{slot->data, slot->bytes & ~size_t{1}, meta};
                     emit_after_unlock(h, ESP_RTL_SDR_EVT_IQ_BLOCK_EX, &extended, cb, ctx);
                 }
+                h->progress.callback.mark(now_ms());
             }
             if (emit_health) {
                 emit_after_unlock(h, ESP_RTL_SDR_EVT_HEALTH, &health, cb, ctx);
@@ -3792,6 +3870,7 @@ static void client_task_fn(void *arg)
     auto *h = static_cast<esp_rtl_sdr_handle *>(arg);
     while (h->tasks_run) {
         usb_host_client_handle_events(h->client, pdMS_TO_TICKS(20));
+        watchdog_poll(h);
         (void)complete_pending_disconnect(h);
         HandleLock admission(h, 0);
         if (!admission.ok() || h->destroying) continue;
@@ -4350,6 +4429,37 @@ esp_err_t esp_rtl_sdr_get_metrics(esp_rtl_sdr_handle_t handle,
     return ESP_OK;
 }
 
+esp_err_t esp_rtl_sdr_get_progress(esp_rtl_sdr_handle_t handle,
+                                  esp_rtl_sdr_progress_t *out)
+{
+    if (!out || out->struct_size != sizeof(*out)) return ESP_ERR_INVALID_ARG;
+    if (!handle_ok(handle)) return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) return ESP_RTL_SDR_ERR_TIMEOUT;
+    const auto &p = handle->progress;
+    esp_rtl_sdr_progress_t snapshot{};
+    snapshot.struct_size = sizeof(snapshot);
+    snapshot.status = p.status.load();
+    snapshot.watchdog_fault = p.fault.load();
+    snapshot.observed_ms = now_ms();
+    snapshot.last_poll_ms = p.last_poll_ms.load();
+    snapshot.watchdog_budget_ms = p.budget_ms.load();
+    snapshot.outstanding_urbs = handle->live_urbs.load();
+    snapshot.control_inflight = handle->ctrl_inflight.load();
+    snapshot.transition_active = handle->start_inflight || handle->ep0_sideband_busy || handle->pause_resubmit;
+    const auto stamp = [](const rtl_progress::Stamp &v, uint32_t &count, uint32_t &ms) {
+        count = v.count.load(std::memory_order_acquire);
+        ms = count ? v.ms.load(std::memory_order_acquire) : 0;
+    };
+    stamp(p.submit,snapshot.submit_count,snapshot.last_submit_ms);
+    stamp(p.completion,snapshot.completion_count,snapshot.last_completion_ms);
+    stamp(p.iq,snapshot.iq_count,snapshot.last_iq_ms);
+    stamp(p.pull,snapshot.pull_publish_count,snapshot.last_pull_publish_ms);
+    stamp(p.callback,snapshot.callback_return_count,snapshot.last_callback_return_ms);
+    *out = snapshot;
+    return ESP_OK;
+}
+
 esp_err_t esp_rtl_sdr_get_identity(esp_rtl_sdr_handle_t handle, esp_rtl_sdr_identity_t *out)
 {
     if (out == nullptr) {
@@ -4895,6 +5005,7 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
         handle->last_xfer_timestamp_us = 0;
         handle->iq_sequence = 0;
         handle->stream_start_ms = now_ms();
+        handle->progress.reset(handle->stream_start_ms);
         RTL_LOGI(handle, "stream start freq=%u sps=%u urbs=%ux%u",
                  static_cast<unsigned>(freq), static_cast<unsigned>(local.sample_rate_sps),
                  static_cast<unsigned>(handle->cfg.transfer_count),
@@ -4913,6 +5024,7 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
         handle->acquisition_configuration_locked = true;
         if (handle->acquisition) handle->acquisition->requested_rate = requested_sps;
         if (!acquisition_epoch(handle, ESP_RTL_SDR_ACQ_START)) { ret = ESP_ERR_INVALID_STATE; break; }
+        handle->progress.arm(now_ms());
         handle->streaming = true;
 
         for (uint32_t i = 0; i < handle->bulk_num; ++i) {
@@ -4925,6 +5037,7 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
                 ret = ESP_RTL_SDR_ERR_USB;
                 break;
             }
+            handle->progress.submit.mark(now_ms());
         }
         if (ret != ESP_OK) {
             break;

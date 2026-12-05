@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **P0 lifecycle admission:** reserve public stop ownership before releasing API lock; defer disconnect/start/reset/select/uninstall and skip forced endpoint commands after observed detach. 27 host suites and native build pass.
+
 - **P0 progress watchdog:** detect steady-state missing URBs, USB completions or IQ without forced cancellation; expose structured transport and delivery progress through esp_rtl_sdr_get_progress. 27 host suites and native build pass; physical validation pending.
 
 - **P0 EP0/deferred close:** publish control retirement after final semaphore access, serialize temporary opens and retries, retain failed-close handles and claims, block new temporary opens until retirement. 26 host suites and native build pass; hardware enumeration/replug pending.

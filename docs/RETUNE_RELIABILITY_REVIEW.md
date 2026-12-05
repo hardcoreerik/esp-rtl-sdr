@@ -202,3 +202,23 @@ Polling can be deferred by contention. Further diagnostic fault context,
 lifecycle admission, recovery metadata and hardware false-positive tests
 remain open. Gemini should measure unchanged soak workload and deliberate
 stall/consumer backpressure separately on the exact pinned revision.
+
+## P0.4 milestone A: public stop admission and detach-aware drain
+
+Public stop now reserves stop_inflight under API lock before releasing it
+to enter the EP0 window. Start/reset/select/uninstall and client detach
+cleanup reject/defer while stop owns the attachment. The fence remains
+until internal stop returns, including its callback. Cleanup-only handles
+must use uninstall retry, not public stop. This prevents the observed
+admission gap; it does not make raw handle lifetime safe against arbitrary
+calls concurrently with a successful uninstall. Owner serialization remains
+required. Stop/free drain skips forced halt/flush/clear after observed
+detach, and skips cleanup EP0 writes if detached. A detach can still occur
+between a check and an IDF call; IDF errors remain checked.
+
+Host 27/27, expanded actual stop/reset, start/disconnect, uninstall and
+drain regression tests. Native P4 ESP-IDF 5.5.4 app 0x612e0 (398048 bytes,
+62% free), +160 versus 4de3510. Logs build/p0-stop-host-build.log,
+build/p0-stop-host-tests.log, build/p0-stop-idf.log. No physical tests.
+Remaining audit: pending control fields, device publication, metrics races,
+callback reentrancy and complete lifetime contract.

@@ -7,8 +7,8 @@
 #define ESP_LOGW(...) ((void)0)
 #define pdTRUE 1
 struct esp_rtl_sdr_handle {
-    std::atomic<bool> ep0_sideband_busy{false},ctrl_inflight{false},start_inflight{false};
-    bool streaming=true,pause_resubmit=false,device_gone=false,iface_claimed=true,destroying=false;
+    std::atomic<bool> ep0_sideband_busy{false},ctrl_inflight{false},start_inflight{false},stop_inflight{false};
+    bool streaming=true,pause_resubmit=false,device_gone=false,iface_claimed=true,destroying=false,uninstall_active=false;
     bool frontend_applied_valid=true,pending_gain=true,pending_gain_mode=true,pending_bias=true,pending_rtl_agc=true,pending_bandwidth=true,bandwidth_applied_valid=true;
     bool bias_kept_across_stop=false,bias_tee_want=false;
     unsigned live_urbs=2,pending_retune_hz=100,pending_rate_sps=240000,device_caps=0,bandwidth_requested_hz=0,stream_start_ms=1;
@@ -24,7 +24,9 @@ static esp_err_t release_result;
 static int64_t now;
 using esp_rtl_sdr_handle_t=esp_rtl_sdr_handle*;
 static bool handle_ok(esp_rtl_sdr_handle*h){return h!=nullptr;}
-struct HandleLock {HandleLock(esp_rtl_sdr_handle*){} bool ok(){return true;}};
+static bool handle_live(esp_rtl_sdr_handle*h){return handle_ok(h);}
+static esp_err_t check_not_reentrant(esp_rtl_sdr_handle*){return ESP_OK;}
+struct HandleLock {HandleLock(esp_rtl_sdr_handle*){} bool ok(){return true;} void release(){}};
 static void set_error_unlocked(esp_rtl_sdr_handle*h,esp_err_t e){h->last_error=e;}
 static int64_t esp_timer_get_time(){return now;}
 static void vTaskDelay(unsigned n){now+=1000*n;}
@@ -65,5 +67,15 @@ int main(){
     h.ep0_sideband_busy=false;h.start_inflight=true;CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
     h.start_inflight=false;h.device_gone=true;CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
     h.device_gone=false;CHECK(esp_rtl_sdr_reset(&h)==ESP_OK && h.state==ESP_RTL_SDR_STATE_IDLE);
+    clear(h); h.stop_inflight=true;
+    CHECK(esp_rtl_sdr_stop(&h,1000)==ESP_RTL_SDR_ERR_BUSY && !released);
+    h.stop_inflight=false; h.start_inflight=true;
+    CHECK(esp_rtl_sdr_stop(&h,1000)==ESP_RTL_SDR_ERR_BUSY && !released);
+    h.start_inflight=false; h.destroying=true;
+    CHECK(esp_rtl_sdr_stop(&h,1000)==ESP_RTL_SDR_ERR_BUSY && !released);
+    h.destroying=false; CHECK(esp_rtl_sdr_stop(&h,1000)==ESP_OK && !h.stop_inflight);
+    h.stop_inflight=true; CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
+    h.stop_inflight=false;
+    clear(h); h.device_gone=true; CHECK(esp_rtl_sdr_stop(&h,1000)==ESP_OK && !cleaned);
     std::puts("actual stop/reset: drain failure, control ownership, release rejection, retry and reset fences passed");
 }

@@ -3,7 +3,7 @@
 #include <atomic>
 struct esp_rtl_sdr_handle {
     rtl_progress::Tracker progress;
-    bool destroying=false,device_gone=false,start_inflight=false,streaming=true,pause_resubmit=false,ctrl_inflight=false,ep_stall_recover=false;
+    bool destroying=false,device_gone=false,start_inflight=false,stop_inflight=false,streaming=true,pause_resubmit=false,ctrl_inflight=false,ep_stall_recover=false;
     std::atomic<bool> ep0_sideband_busy{false};
     std::atomic<uint32_t> live_urbs{4};
     esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;

@@ -356,7 +356,7 @@ struct esp_rtl_sdr_handle {
     bool iface_claimed = false;
     QueueHandle_t probe_q = nullptr;
     std::atomic<bool> device_gone{false}; /* cleared only after the device is closed */
-    std::atomic<bool> start_inflight{false};
+    std::atomic<bool> start_inflight{false}, stop_inflight{false};
     TaskHandle_t host_task = nullptr;
     TaskHandle_t client_task = nullptr;
     TaskHandle_t delivery_task = nullptr;
@@ -582,7 +582,8 @@ private:
 // Admission is serialized by HandleLock; client teardown waits for this scope.
 class StartInFlight {
 public:
-    explicit StartInFlight(esp_rtl_sdr_handle *h) : flag_(h->start_inflight) {
+    explicit StartInFlight(esp_rtl_sdr_handle *h) : StartInFlight(h->start_inflight) {}
+    explicit StartInFlight(std::atomic<bool> &flag) : flag_(flag) {
         flag_.store(true, std::memory_order_release);
     }
     ~StartInFlight() { flag_.store(false, std::memory_order_release); }
@@ -2489,14 +2490,16 @@ static bool wait_bulk_idle(esp_rtl_sdr_handle *h, uint32_t ms, bool stop_on_erro
 static bool drain_live_urbs(esp_rtl_sdr_handle *h, uint32_t poll_ms, uint32_t flush_poll_ms)
 {
     if (!h || wait_bulk_idle(h, poll_ms)) return true;
-    if (!h->dev) return false;
+    if (!h->dev || h->device_gone) return false;
     const esp_err_t halt = usb_host_endpoint_halt(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+    if (h->device_gone) return wait_bulk_idle(h, flush_poll_ms);
     const esp_err_t flush = usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
     if (flush != ESP_OK) {
         RTL_LOGW(h, "bulk stop cancellation failed halt=%d flush=%d", (int)halt, (int)flush);
         return false;
     }
     if (!wait_bulk_idle(h, flush_poll_ms)) return false;
+    if (h->device_gone) return true;
     const esp_err_t clear = usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
     if (clear != ESP_OK) RTL_LOGW(h, "bulk stop endpoint clear failed: %d", (int)clear);
     // Ownership is retired even if endpoint clear fails; stop releases interface.
@@ -2529,7 +2532,7 @@ static void watchdog_poll(esp_rtl_sdr_handle *h)
     };
     if (h->device_gone) { suppress(ESP_RTL_SDR_PROGRESS_DETACHED); return; }
     if (h->state == ESP_RTL_SDR_STATE_FAULT) { p.status = ESP_RTL_SDR_PROGRESS_FAULT; return; }
-    if (h->start_inflight || h->state == ESP_RTL_SDR_STATE_STARTING ||
+    if (h->start_inflight || h->stop_inflight || h->state == ESP_RTL_SDR_STATE_STARTING ||
         h->state == ESP_RTL_SDR_STATE_STOPPING) {
         suppress(ESP_RTL_SDR_PROGRESS_TRANSITION); return;
     }
@@ -3840,7 +3843,7 @@ static bool complete_pending_disconnect(esp_rtl_sdr_handle *h)
 {
     HandleLock admission(h, 0);
     if (!admission.ok() || !h->device_gone || h->destroying ||
-        h->start_inflight.load(std::memory_order_acquire)) return false;
+        h->start_inflight.load(std::memory_order_acquire) || h->stop_inflight.load(std::memory_order_acquire)) return false;
     h->streaming = false;
     h->state = ESP_RTL_SDR_STATE_FAULT;
     if (!release_after_unplug(h)) return false;
@@ -4233,7 +4236,7 @@ esp_err_t esp_rtl_sdr_uninstall(esp_rtl_sdr_handle_t handle)
         if (!lk.ok()) {
             return ESP_RTL_SDR_ERR_TIMEOUT;
         }
-        if (handle->uninstall_active || handle->start_inflight.load(std::memory_order_acquire))
+        if (handle->uninstall_active || handle->start_inflight.load(std::memory_order_acquire) || handle->stop_inflight.load(std::memory_order_acquire))
             return ESP_RTL_SDR_ERR_BUSY;
         const uint32_t depth = __atomic_load_n(&handle->in_callback_depth, __ATOMIC_SEQ_CST);
         const TaskHandle_t cb = __atomic_load_n(&handle->callback_task, __ATOMIC_SEQ_CST);
@@ -4446,7 +4449,7 @@ esp_err_t esp_rtl_sdr_get_progress(esp_rtl_sdr_handle_t handle,
     snapshot.watchdog_budget_ms = p.budget_ms.load();
     snapshot.outstanding_urbs = handle->live_urbs.load();
     snapshot.control_inflight = handle->ctrl_inflight.load();
-    snapshot.transition_active = handle->start_inflight || handle->ep0_sideband_busy || handle->pause_resubmit;
+    snapshot.transition_active = handle->start_inflight || handle->stop_inflight || handle->ep0_sideband_busy || handle->pause_resubmit;
     const auto stamp = [](const rtl_progress::Stamp &v, uint32_t &count, uint32_t &ms) {
         count = v.count.load(std::memory_order_acquire);
         ms = count ? v.ms.load(std::memory_order_acquire) : 0;
@@ -4668,7 +4671,7 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms
         RTL_LOGW(h, "stop: control transfer still outstanding; retain interface");
     }
     if (cleanup_error == ESP_OK && h->iface_claimed && h->dev != nullptr) {
-        run_cleanup_best_effort(h, h->bias_kept_across_stop);
+        if (!h->device_gone) run_cleanup_best_effort(h, h->bias_kept_across_stop);
         if (h->ctrl_inflight.load(std::memory_order_acquire)) {
             cleanup_error = ESP_RTL_SDR_ERR_TIMEOUT;
             RTL_LOGW(h, "stop: cleanup control still outstanding; retain interface");
@@ -4779,7 +4782,7 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
         set_error_unlocked(handle, ESP_RTL_SDR_ERR_FAULT);
         return ESP_RTL_SDR_ERR_FAULT;
     }
-    if (handle->state != ESP_RTL_SDR_STATE_IDLE) {
+    if (handle->destroying || handle->start_inflight || handle->stop_inflight || handle->state != ESP_RTL_SDR_STATE_IDLE) {
         /* STREAMING / STOPPING / STARTING — no concurrent start. */
         set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
         return ESP_RTL_SDR_ERR_BUSY;
@@ -5145,33 +5148,23 @@ esp_err_t esp_rtl_sdr_retune_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_
 
 esp_err_t esp_rtl_sdr_stop(esp_rtl_sdr_handle_t handle, uint32_t timeout_ms)
 {
-    if (handle == nullptr) {
-        return ESP_OK;
+    if (handle == nullptr) return ESP_OK;
+    if (!handle_live(handle)) return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    HandleLock lk(handle);
+    if (!lk.ok()) return ESP_RTL_SDR_ERR_TIMEOUT;
+    if (handle->destroying || handle->uninstall_active ||
+        handle->start_inflight || handle->stop_inflight)
+        return ESP_RTL_SDR_ERR_BUSY;
+    esp_err_t re = check_not_reentrant(handle);
+    if (re != ESP_OK) {
+        set_error_unlocked(handle, re);
+        return re;
     }
-    if (!handle_live(handle)) {
-        return ESP_RTL_SDR_ERR_STALE_HANDLE;
-    }
-    {
-        HandleLock lk(handle);
-        if (!lk.ok()) {
-            return ESP_RTL_SDR_ERR_TIMEOUT;
-        }
-        if (!handle->destroying) {
-            esp_err_t re = check_not_reentrant(handle);
-            if (re != ESP_OK) {
-                set_error_unlocked(handle, re);
-                return re;
-            }
-        }
-        if (handle->state == ESP_RTL_SDR_STATE_IDLE ||
-            handle->state == ESP_RTL_SDR_STATE_UNINSTALLED) {
-            return ESP_OK;
-        }
-        if (handle->state == ESP_RTL_SDR_STATE_STARTING) {
-            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
-            return ESP_RTL_SDR_ERR_BUSY;
-        }
-    }
+    if (handle->state == ESP_RTL_SDR_STATE_IDLE ||
+        handle->state == ESP_RTL_SDR_STATE_UNINSTALLED) return ESP_OK;
+    if (handle->state == ESP_RTL_SDR_STATE_STARTING) return ESP_RTL_SDR_ERR_BUSY;
+    StartInFlight stop_operation(handle->stop_inflight);
+    lk.release();
     return stop_stream_internal(handle, timeout_ms, /*keep_bias=*/true);
 }
 
@@ -5196,7 +5189,7 @@ esp_err_t esp_rtl_sdr_reset(esp_rtl_sdr_handle_t handle)
     if (handle->live_urbs > 0 || handle->iface_claimed ||
         handle->ctrl_inflight.load(std::memory_order_acquire) ||
         handle->ep0_sideband_busy.load(std::memory_order_acquire) ||
-        handle->start_inflight.load(std::memory_order_acquire) || handle->device_gone) {
+        handle->start_inflight.load(std::memory_order_acquire) || handle->stop_inflight || handle->device_gone) {
         set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
         return ESP_RTL_SDR_ERR_BUSY;
     }
@@ -5817,7 +5810,8 @@ esp_err_t esp_rtl_sdr_select_device(esp_rtl_sdr_handle_t handle, size_t index)
             set_error_unlocked(handle, re);
             return re;
         }
-        if (handle->state == ESP_RTL_SDR_STATE_STREAMING ||
+        if (handle->destroying || handle->start_inflight || handle->stop_inflight ||
+            handle->state == ESP_RTL_SDR_STATE_STREAMING ||
             handle->state == ESP_RTL_SDR_STATE_STOPPING ||
             handle->state == ESP_RTL_SDR_STATE_STARTING) {
             set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
@@ -5885,7 +5879,8 @@ esp_err_t esp_rtl_sdr_select_device_serial(esp_rtl_sdr_handle_t handle, const ch
             set_error_unlocked(handle, re);
             return re;
         }
-        if (handle->state == ESP_RTL_SDR_STATE_STREAMING ||
+        if (handle->destroying || handle->start_inflight || handle->stop_inflight ||
+            handle->state == ESP_RTL_SDR_STATE_STREAMING ||
             handle->state == ESP_RTL_SDR_STATE_STOPPING ||
             handle->state == ESP_RTL_SDR_STATE_STARTING) {
             set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);

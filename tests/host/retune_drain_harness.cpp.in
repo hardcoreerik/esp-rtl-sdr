@@ -60,5 +60,9 @@ int main(){
     assert(!drain_live_urbs(&h,5,20) && ticks==25 && calls==2 && h.live_urbs==3);
     reset(h,10000,10000);h.pause_resubmit=true;flush_fail=true;
     assert(!drain_live_urbs(&h,5,20) && calls==2 && h.live_urbs==3);
+    reset(h,10000,10000);h.pause_resubmit=true;detach_at=3;
+    assert(!drain_live_urbs(&h,5,20) && calls==0 && h.live_urbs==3);
+    reset(h,10000,10);h.pause_resubmit=true;detach_at=7;
+    assert(drain_live_urbs(&h,5,20) && calls==2 && h.device_gone);
     std::puts("natural-only retune, timeout, error deferral and ordered stop cancellation passed");
 }

@@ -9,7 +9,7 @@
 #define ESP_LOGI(...) ((void)0)
 enum class RtlProfileId { Unknown, Supported };
 struct esp_rtl_sdr_handle {
-    std::atomic<bool> device_gone{false}, start_inflight{false};
+    std::atomic<bool> device_gone{false}, start_inflight{false},stop_inflight{false};
     std::atomic<bool> ep0_sideband_busy{false};
     void *dev = reinterpret_cast<void *>(1), *probe_q = nullptr;
     void *client = reinterpret_cast<void *>(3), *ctrl_mutex = reinterpret_cast<void *>(4);
@@ -158,6 +158,9 @@ int main() {
         expect(stopped == 0 && !gone.start_inflight, "rejected start never owns USB resources");
         reset();
         esp_rtl_sdr_handle retry; retry.device_gone = true;
+        retry.stop_inflight = true;
+        expect(!complete_pending_disconnect(&retry) && closed == 0, "stop owns attachment");
+        retry.stop_inflight = false;
         retry.ep0_sideband_busy = true;
         expect(!complete_pending_disconnect(&retry) && closed == 0 && retry.ep0_sideband_busy, "EP0 owner retained");
         retry.ep0_sideband_busy = false; retry.live_urbs = 1;

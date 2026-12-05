@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Tab5 retune reliability checkpoint (2026-12-05):** driver `e2a8504` completed 10,000 target retunes (10,002 successful device counter, zero failed) with 4 x 16 KiB at 240 kS/s, natural drain, no reported USB errors, gaps, losses, ring drops or device faults. Host capture interrupted at 12:04 and reattached; at-8000 timing window (256 retunes) median 204.083 ms / max 218.161 ms to first IQ. Not a reception-equivalence or newer-revision certification. See [evidence and limitations](docs/RETUNE_USB_RELIABILITY.md).
+
 - **Acquisition metadata needs far less internal RAM.** The 64-entry read-metadata queue is allocated apart from the internal acquisition block, so the heap can place it in external RAM. On an application with a small internal pool the previous 17 KB internal block left about 1 KB of DMA-capable memory.
 - **Bias survives stop/start on the same dongle.** `esp_rtl_sdr_stop` no longer clears the bias request or switches the bias pin off when the owner had bias ON on a bias-capable dongle (V4, V4L); the next `esp_rtl_sdr_start` on the same device restores it. Uninstall, a failed start, reset, detach, any bias error and a fresh handle still start with bias OFF, and dongles without bias are untouched. Nothing is persisted: a reboot or power cycle always starts OFF.
 - **New `esp_rtl_sdr_set_sample_rate_live()` and `ESP_RTL_SDR_EVT_RATE_CHANGED`.** Changes the sample rate of a streaming receiver using the hot-retune window (drain, resampler records, IF restore, tune, pull-ring reset, new acquisition epoch) instead of stop/start. `esp_rtl_sdr_set_sample_rate` still returns `ERR_BUSY` while streaming.

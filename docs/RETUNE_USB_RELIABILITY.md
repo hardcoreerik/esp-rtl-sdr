@@ -98,3 +98,47 @@ The previously missing ownership harness is now implemented. It extracts the act
 ## Lifecycle review
 
 See [RETUNE_RELIABILITY_REVIEW.md](RETUNE_RELIABILITY_REVIEW.md) for the follow-up review, lifecycle corrections, 25-suite regression results and remaining hardware-dependent risks.
+
+## Hardware checkpoint: 10,000 hot retunes (2026-12-05)
+
+**PASS at 12:50:24 Pacific**, one receive-only run on COM17 Tab5
+(ESP32-P4, RTL-SDR Blog V4L, ESP-IDF 5.5.4, stock hcd_dwc.c; OrcSDR's
+existing root-port recovery patch in hub.c/usb_host.c remains applied).
+Driver e2a8504fd8d25a6b161ee8db2b87dff47bc1dcd2, not later revisions.
+9-channel range 444.95–445.05 MHz, 240 kS/s, reuse off,
+metadata=1 grace=2 guard=10000 bytes=16384 count=4 interval=280.
+10,000 target, device tune counter 10002/0. Final checkpoint reports zero
+gaps, losses, ring drops, USB errors, failed controls and known lost samples;
+no fault, bulk-error or disconnect messages in captured run logs.
+Final free internal memory 33,855 bytes. The scanner was stopped and splash
+gate restored at completion.
+
+**Host interruption:** 12:04:21 PC script stopped on garbled serial line
+(KeyError: 'tune'); checkpoint labelled failure at 3562 is a host event.
+At 12:04:57 device counter 3636/0, no reboot or fault logged. Script was
+rejoined without rebooting device; two rejoin attempts encountered busy
+COM17. The run was not continuously observed by host. The attach script's
+elapsed time is only the attached portion, not total device run time.
+Final checkpoint lacks phase rows, so use at-8000 (12:36:00, 256 retunes).
+No proof of equal call reception, absolute absence of physical sample
+loss, speed gain over old cancellation mode, or hardware qualification of
+7760112/708754f or other geometries.
+
+| Phase | min ms | median ms | p95 ms | p99 ms | max ms |
+|---|---:|---:|---:|---:|---:|
+| queue | 0.392 | 8.246 | 16.093 | 18.518 | 20.373 |
+| drain | 103.961 | 118.969 | 132.964 | 133.968 | 136.190 |
+| tuner | 24.329 | 24.412 | 26.481 | 26.565 | 26.734 |
+| frontend | 6.913 | 6.929 | 6.958 | 7.010 | 7.134 |
+| fifo | 3.255 | 3.275 | 3.301 | 3.327 | 3.389 |
+| resume_to_iq | 33.733 | 33.994 | 34.178 | 34.212 | 34.227 |
+| request_to_iq | 178.657 | 204.083 | 214.973 | 217.688 | 218.161 |
+| request_to_guard | 212.938 | 238.507 | 249.304 | 252.050 | 252.646 |
+
+Evidence: F:/Ai/OrcSDR-Temp/drv-rel-2026-12-05/:
+r16k4.out, r16k4-attach.out, r16k4-checkpoints.jsonl, r16k4-serial.log,
+DV_DRIVER_RELIABILITY_HANDOFF.md. Exact checkpoint excerpts and source
+SHA256 values are archived in docs/validation/tab5-retune-2026-12-05.json
+in the driver repository. Next: repeat baseline on 7760112, then smaller
+transfer geometries and conducted reception A/B. No production default change.
+

@@ -1,0 +1,182 @@
+{
+  "driver": "e2a8504fd8d25a6b161ee8db2b87dff47bc1dcd2",
+  "source_sha256": {
+    "r16k4.out": "97b3770907ca1817df2a18e005da6370339d56d4866ddae17016d83bc32dc3e8",
+    "r16k4-attach.out": "e075660f9015367dac01fad7791086674ed128b1a1a999f5dae8d77ba19189e4",
+    "r16k4-checkpoints.jsonl": "1bf6b7f2082c3aae6378068a25b7e09738026e535c06e04320f43918a8d433dd",
+    "r16k4-serial.log": "77042d01e9941d0c6f97ad80f6a3eaa5d5d9a9fc7deefb3f9a5a407918ec0b5d"
+  },
+  "host_interruption": "12:04:21 KeyError tune; reattached without reported reboot",
+  "completed": "2026-12-05 12:50:24 Pacific",
+  "timing_checkpoint": {
+    "name": "r16k4",
+    "settings": "metadata=1 grace=2 guard=10000 bytes=16384 count=4 interval=280",
+    "label": "at-8000",
+    "retunes": 8002,
+    "seconds": 1853.8,
+    "patterns": {},
+    "status": {
+      "tune": "8003/0",
+      "blocks": "50693",
+      "gaps": "0",
+      "loss": "0",
+      "settle_skipped": "9082",
+      "ring_drops": "0",
+      "ring_max": "1639",
+      "worker_busy_pm": "311",
+      "blk_us_avg": "5020",
+      "blk_us_max": "6903",
+      "wrong_rate": "0"
+    },
+    "state": {
+      "metadata_on": "1",
+      "configure": "ESP_OK",
+      "blocks": "80893",
+      "epoch": "8008",
+      "generation": "8008",
+      "center": "444952500",
+      "flags": "0x08000",
+      "flags_seen": "0x1c123",
+      "failed_controls": "0",
+      "usb_errors": "0",
+      "known_lost": "0",
+      "internal_free": "32855"
+    },
+    "gate": {
+      "used": "1",
+      "expected": "444965000",
+      "landed": "0",
+      "accepted": "50721",
+      "wrong_center": "1073",
+      "uncertain": "0",
+      "errors": "0",
+      "settling": "8007",
+      "landings": "8007",
+      "generations": "8006",
+      "side_epochs": "0",
+      "losses": "0",
+      "land_ms_last": "250",
+      "land_ms_avg": "227"
+    },
+    "phases": {
+      "queue": {
+        "n": "256",
+        "min": "392",
+        "median": "8246",
+        "p95": "16093",
+        "p99": "18518",
+        "max": "20373"
+      },
+      "drain": {
+        "n": "256",
+        "min": "103961",
+        "median": "118969",
+        "p95": "132964",
+        "p99": "133968",
+        "max": "136190"
+      },
+      "tuner": {
+        "n": "256",
+        "min": "24329",
+        "median": "24412",
+        "p95": "26481",
+        "p99": "26565",
+        "max": "26734"
+      },
+      "frontend": {
+        "n": "256",
+        "min": "6913",
+        "median": "6929",
+        "p95": "6958",
+        "p99": "7010",
+        "max": "7134"
+      },
+      "fifo": {
+        "n": "256",
+        "min": "3255",
+        "median": "3275",
+        "p95": "3301",
+        "p99": "3327",
+        "max": "3389"
+      },
+      "resume_to_iq": {
+        "n": "256",
+        "min": "33733",
+        "median": "33994",
+        "p95": "34178",
+        "p99": "34212",
+        "max": "34227"
+      },
+      "request_to_iq": {
+        "n": "256",
+        "min": "178657",
+        "median": "204083",
+        "p95": "214973",
+        "p99": "217688",
+        "max": "218161"
+      },
+      "request_to_guard": {
+        "n": "256",
+        "min": "212938",
+        "median": "238507",
+        "p95": "249304",
+        "p99": "252050",
+        "max": "252646"
+      }
+    },
+    "timing": "RTL_DV_ACQ_TIMING retunes=256 kept=256 unfinished=0 combined_bandwidth=0 unit=us"
+  },
+  "final_checkpoint": {
+    "name": "r16k4",
+    "settings": "metadata=1 grace=2 guard=10000 bytes=16384 count=4 interval=280",
+    "label": "at-10000",
+    "retunes": 10000,
+    "seconds": 2708.5,
+    "patterns": {},
+    "status": {
+      "tune": "10002/0",
+      "blocks": "63295",
+      "gaps": "0",
+      "loss": "0",
+      "settle_skipped": "11356",
+      "ring_drops": "0",
+      "ring_max": "1639",
+      "worker_busy_pm": "311",
+      "blk_us_avg": "5018",
+      "blk_us_max": "6903",
+      "wrong_rate": "0"
+    },
+    "state": {
+      "metadata_on": "1",
+      "configure": "ESP_OK",
+      "blocks": "95770",
+      "epoch": "10006",
+      "generation": "10006",
+      "center": "444952500",
+      "flags": "0x08000",
+      "flags_seen": "0x1c123",
+      "failed_controls": "0",
+      "usb_errors": "0",
+      "known_lost": "0",
+      "internal_free": "33855"
+    },
+    "gate": {
+      "used": "1",
+      "expected": "444965000",
+      "landed": "0",
+      "accepted": "63324",
+      "wrong_center": "1349",
+      "uncertain": "0",
+      "errors": "0",
+      "settling": "10005",
+      "landings": "10005",
+      "generations": "10004",
+      "side_epochs": "0",
+      "losses": "0",
+      "land_ms_last": "215",
+      "land_ms_avg": "227"
+    },
+    "phases": {},
+    "timing": "RTL_DV_ACQ_TIMING retunes=256 kept=256 unfinished=0 combined_bandwidth=0 unit=us"
+  }
+}

@@ -1,0 +1,46 @@
+#include <cstdint>
+#include <cassert>
+#include <cstdio>
+using TickType_t=uint32_t;
+struct esp_rtl_sdr_handle {
+    bool streaming=true, pause_resubmit=false;
+    uint32_t live_urbs=3;
+    void *dev=reinterpret_cast<void*>(1);
+};
+static TickType_t ticks, natural_done, flush_done;
+static unsigned calls;
+static bool flushed;
+static esp_rtl_sdr_handle *active;
+static constexpr int ESP_RTL_SDR_BULK_EP_IN=0x81;
+#define ESP_LOGW(...) ((void)0)
+#define TAG "test"
+#define pdMS_TO_TICKS(x) (x)
+static TickType_t xTaskGetTickCount() {return ticks;}
+static void vTaskDelay(TickType_t ms) {
+    ticks+=ms;
+    if ((!flushed && ticks>=natural_done) || (flushed && ticks>=flush_done))
+        active->live_urbs=0; // callback-owned retirement, never driver-forced
+}
+static void usb_host_endpoint_halt(void*,int) {assert(active->pause_resubmit && calls==0); ++calls;}
+static void usb_host_endpoint_flush(void*,int) {assert(calls==1); ++calls; flushed=true;}
+static void usb_host_endpoint_clear(void*,int) {assert(calls==2); ++calls;}
+// ACTUAL_DRAIN
+static void reset(esp_rtl_sdr_handle &h, unsigned natural, unsigned after_flush) {
+    h={}; active=&h; ticks=0; calls=0; flushed=false; natural_done=natural; flush_done=after_flush;
+}
+int main() {
+    esp_rtl_sdr_handle h;
+    reset(h,40,1000);
+    assert(bulk_pause_and_drain(&h) && ticks==40 && calls==0 && h.live_urbs==0);
+    reset(h,40,10);
+    assert(bulk_pause_and_drain(&h,5) && ticks==10 && calls==3 && h.live_urbs==0);
+    reset(h,10000,10000);
+    assert(!bulk_pause_and_drain(&h,5) && calls==3 && h.live_urbs==3 && h.pause_resubmit);
+    reset(h,10000,10000);
+    h.live_urbs=0;
+    assert(bulk_pause_and_drain(&h,5) && calls==0 && ticks==0);
+    reset(h,10000,10000);
+    h.streaming=false;
+    assert(bulk_pause_and_drain(&h,5) && calls==0 && ticks==0 && !h.pause_resubmit);
+    std::puts("retune drain natural/expedited/timeout/idle tests passed (mock USB)");
+}

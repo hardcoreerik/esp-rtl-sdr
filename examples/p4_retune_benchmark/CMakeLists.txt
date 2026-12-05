@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+if(NOT SDKCONFIG)
+    set(SDKCONFIG "${CMAKE_BINARY_DIR}/sdkconfig")
+endif()
+set(EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4_serial_smoke/components/esp_rtl_sdr")
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+idf_build_set_property(MINIMAL_BUILD ON)
+project(esp_rtl_sdr_retune_benchmark)

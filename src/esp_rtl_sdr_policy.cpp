@@ -306,6 +306,7 @@ esp_err_t esp_rtl_sdr_config_validate(const esp_rtl_sdr_config_t *config)
     std::memcpy(&local, config, config->struct_size);
     local.struct_size = sizeof(local);
 
+    if (local.retune_drain_grace_ms > 800u) return ESP_ERR_INVALID_ARG;
     if (!is_xfer_bytes_ok(local.transfer_bytes)) {
         return ESP_ERR_INVALID_ARG;
     }

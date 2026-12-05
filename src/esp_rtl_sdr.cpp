@@ -370,6 +370,7 @@ struct esp_rtl_sdr_handle {
     esp_err_t ctrl_status = ESP_OK;
     bool ctrl_stall = false;
     uint16_t ctrl_data_len = 0; /* bytes the device returned in the data stage of the last control transfer */
+    int64_t ctrl_callback_us = 0; /* published with ctrl_sem; not hardware completion time */
     uint32_t last_pll_if_hz = 0; /* PLL IF used by the last run_tune */
     bool e4000_offset_requested = false;
     uint32_t e4000_rate_sps = ESP_RTL_SDR_RATE_960K;
@@ -773,6 +774,7 @@ static void ctrl_cb(usb_transfer_t *xfer)
     h->ctrl_status = (xfer->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
     h->ctrl_stall = (xfer->status == USB_TRANSFER_STATUS_STALL);
     h->ctrl_data_len = rtl_usb::ctrl_data_bytes(xfer->actual_num_bytes);
+    h->ctrl_callback_us = esp_timer_get_time();
     h->ctrl_inflight.store(false, std::memory_order_release);
     xSemaphoreGive(h->ctrl_sem);
 }
@@ -985,7 +987,9 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
         xSemaphoreTake(h->ctrl_sem, 0);
 
         h->ctrl_inflight.store(true, std::memory_order_release);
+        const int64_t t_submit = esp_timer_get_time();
         esp_err_t ret = usb_host_transfer_submit_control(h->client, x);
+        const int64_t t_submitted = esp_timer_get_time();
         if (ret != ESP_OK) {
             h->ctrl_inflight.store(false, std::memory_order_release);
             final_err = ESP_RTL_SDR_ERR_USB;
@@ -1009,6 +1013,10 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
             final_err = ESP_RTL_SDR_ERR_TIMEOUT;
             break;
         }
+        const int64_t t_wake = esp_timer_get_time();
+        RTL_LOGD(h, "ep0 timing us: submit=%lld callback=%lld wake=%lld value=%04x index=%04x attempt=%d result=%d",
+                 (long long)(t_submitted-t_submit), (long long)(h->ctrl_callback_us-t_submit),
+                 (long long)(t_wake-h->ctrl_callback_us), (unsigned)wValue, (unsigned)wIndex, attempt, (int)h->ctrl_status);
         if (h->ctrl_status == ESP_OK) {
             if (rtl_usb::is_in(bm) && response != nullptr && response_length > 0) {
                 const uint16_t expected = (response_length < wLength) ? response_length : wLength;
@@ -2518,13 +2526,13 @@ static bool drain_live_urbs(esp_rtl_sdr_handle *h, uint32_t poll_ms, uint32_t fl
 }
 
 /** Pause bulk IN and drain live URBs so EP0 is safe (retune / gain / bias). */
-static bool bulk_pause_and_drain(esp_rtl_sdr_handle *h)
+static bool bulk_pause_and_drain(esp_rtl_sdr_handle *h, uint32_t natural_ms = 800)
 {
     if (h == nullptr || !h->streaming) {
         return true;
     }
     h->pause_resubmit = true;
-    const bool drained = drain_live_urbs(h, 800, 300);
+    const bool drained = drain_live_urbs(h, natural_ms, 300);
     if (!drained) {
         ESP_LOGW(TAG, "bulk pause timeout live_urbs=%u; defer EP0/resume",
                  static_cast<unsigned>(h->live_urbs));
@@ -2631,9 +2639,10 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h)
      * hop because each retune takes ~188 ms. Nobody had measured which
      * phase that is. */
     const int64_t t_rt0 = esp_timer_get_time();
-    int64_t t_drained = t_rt0, t_tuned = t_rt0, t_frontend = t_rt0;
+    int64_t t_drained = t_rt0, t_tuned = t_rt0, t_frontend = t_rt0, t_fifo = t_rt0;
 
-    if (!bulk_pause_and_drain(h)) {
+    const uint32_t grace_ms = h->cfg.retune_drain_grace_ms ? h->cfg.retune_drain_grace_ms : 800;
+    if (!bulk_pause_and_drain(h, grace_ms)) {
         h->retune_busy = false;
         h->ep0_sideband_busy = false;
         return ESP_RTL_SDR_ERR_TIMEOUT;
@@ -2669,16 +2678,18 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h)
             applied_width = 0; /* width from a different route class */
         }
         err = apply_bandwidth_transaction(h, tune_hz, applied_width);
+        t_tuned = esp_timer_get_time(); // combined tuning/frontend/bandwidth transaction
     } else {
         err = run_profile_tune(h, tune_hz, h->frequency_hz);
+        t_tuned = esp_timer_get_time();
         if (err == ESP_OK) err = run_band_frontend(h, tune_hz);
     }
+    t_frontend = esp_timer_get_time();
     if (err == ESP_OK) {
         err = run_acquisition_fifo_reset(h);
         if (err != ESP_OK) { h->streaming = false; h->state = ESP_RTL_SDR_STATE_FAULT; }
     }
-    t_tuned = esp_timer_get_time();
-    t_frontend = esp_timer_get_time();
+    t_fifo = esp_timer_get_time();
     if (err == ESP_OK) {
         h->frequency_hz = tune_hz;
         h->metrics.frequency_hz = tune_hz;
@@ -2720,10 +2731,11 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h)
     acquisition_epoch(h, err == ESP_OK ? ESP_RTL_SDR_ACQ_RETUNE : ESP_RTL_SDR_ACQ_CONTROL_FAILED, err == ESP_OK);
     if (h->state != ESP_RTL_SDR_STATE_FAULT) bulk_resume(h);
     const int64_t t_resumed = esp_timer_get_time();
-    RTL_LOGD(h, "retune phases us: drain=%lld tune=%lld frontend=%lld resume=%lld total=%lld",
+    RTL_LOGD(h, "retune phases us: drain=%lld tune=%lld frontend=%lld fifo=%lld resume=%lld total=%lld combined_bw=%d result=%d",
              (long long)(t_drained - t_rt0), (long long)(t_tuned - t_drained),
-             (long long)(t_frontend - t_tuned), (long long)(t_resumed - t_frontend),
-             (long long)(t_resumed - t_rt0));
+             (long long)(t_frontend - t_tuned), (long long)(t_fifo - t_frontend),
+             (long long)(t_resumed - t_fifo), (long long)(t_resumed - t_rt0),
+             measured_bw ? 1 : 0, (int)err);
 
     h->retune_busy = false;
     h->ep0_sideband_busy = false;

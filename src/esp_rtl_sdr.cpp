@@ -43,6 +43,7 @@
 #include "gain_r820t2.hpp"
 #include "r820t2_band.hpp"
 #include "rtl_usb_guard.hpp"
+#include "rtl_ep0_gpio_cache.hpp"
 #include "rtl_usb_shutdown.hpp"
 #include "rtl_pull_alloc.hpp"
 #include "rtl_acquisition.hpp"
@@ -366,6 +367,7 @@ struct esp_rtl_sdr_handle {
 
     SemaphoreHandle_t ctrl_sem = nullptr;
     SemaphoreHandle_t ctrl_mutex = nullptr;
+    rtl_ep0::V4LGpioCache v4l_gpio_cache; // ctrl_mutex protected
     usb_transfer_t *ctrl_xfer = nullptr;
     esp_err_t ctrl_status = ESP_OK;
     bool ctrl_stall = false;
@@ -958,7 +960,12 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
                                       const uint8_t *data, uint16_t wLength, bool expect_stall,
                                       uint8_t *response, uint16_t response_length)
 {
+    const bool track_gpio = (h->cfg.ep0_experiment_flags & ESP_RTL_SDR_EP0_EXPERIMENT_V4L_GPIO_REUSE) != 0;
+    if (track_gpio && (dev != h->dev || h->profile != RtlProfileId::BlogV4L ||
+                       !rtl_ep0::keeps_v4l_gpio(bm, bRequest, wValue, wIndex, data, wLength)))
+        h->v4l_gpio_cache.invalidate();
     if (h->ctrl_inflight.load(std::memory_order_acquire)) {
+        h->v4l_gpio_cache.invalidate();
         /* A timed-out transfer has not completed yet; ctrl_xfer cannot be reused. */
         return ESP_RTL_SDR_ERR_TIMEOUT;
     }
@@ -966,6 +973,7 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
         RTL_LOGE(h, "control request rejected before submit: type=%02x index=%04x len=%u, buffer holds %u",
                  static_cast<unsigned>(bm), static_cast<unsigned>(wIndex), static_cast<unsigned>(wLength),
                  static_cast<unsigned>(kCtrlXferBytes - sizeof(usb_setup_packet_t)));
+        h->v4l_gpio_cache.invalidate();
         return ESP_ERR_INVALID_ARG;
     }
     esp_err_t final_err = ESP_FAIL;
@@ -1042,6 +1050,7 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
             break;
         }
         if (h->ctrl_stall) {
+            h->v4l_gpio_cache.invalidate();
             if (expect_stall) {
                 final_err = ESP_OK;
                 break;
@@ -1053,6 +1062,7 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
         final_err = ESP_RTL_SDR_ERR_USB;
         break;
     }
+    if (final_err != ESP_OK) h->v4l_gpio_cache.invalidate();
     return final_err;
 }
 
@@ -2050,7 +2060,37 @@ static esp_err_t run_band_frontend(esp_rtl_sdr_handle *h, uint32_t rf_hz,
     return ESP_OK;
 }
 
-static esp_err_t run_band_frontend(esp_rtl_sdr_handle *h, uint32_t rf_hz)
+// Group the three GPIO writes under the same control mutex as their shadow.
+// No URB ownership, tuner sequencing or retry policy changes.
+static esp_err_t run_v4l_gpio_experiment(esp_rtl_sdr_handle *h, const RtlControlRecord (&gpio)[3])
+{
+    xSemaphoreTake(h->ctrl_mutex, portMAX_DELAY);
+    const auto dev = h->dev;
+    esp_err_t err = ESP_RTL_SDR_ERR_USB;
+    bool reused = false;
+    if (dev && !h->device_gone && h->streaming && !h->ctrl_inflight.load(std::memory_order_acquire)) {
+        if (h->v4l_gpio_cache.matches(dev, gpio[0].data[0], gpio[1].data[0], gpio[2].data[0])) {
+            err = ESP_OK; reused = true;
+        } else {
+            h->v4l_gpio_cache.invalidate();
+            for (const auto &r : gpio) {
+                if (h->device_gone || !h->streaming) { err = ESP_RTL_SDR_ERR_USB; break; }
+                err = ctrl_transfer_locked(h, dev, r.request_type, 0, r.value, r.index,
+                                           r.data, r.length, false, nullptr, 0);
+                if (err != ESP_OK) break;
+            }
+            if (err == ESP_OK && !h->device_gone && h->streaming)
+                h->v4l_gpio_cache.remember(dev, gpio[0].data[0], gpio[1].data[0], gpio[2].data[0]);
+            else if (err == ESP_OK) err = ESP_RTL_SDR_ERR_USB;
+        }
+    }
+    if (err != ESP_OK) h->v4l_gpio_cache.invalidate();
+    xSemaphoreGive(h->ctrl_mutex);
+    RTL_LOGD(h, "ep0 v4l gpio: reused=%d skipped=%u result=%d", reused, reused ? 3u : 0u, (int)err);
+    return err;
+}
+
+static esp_err_t run_band_frontend(esp_rtl_sdr_handle *h, uint32_t rf_hz, bool hot_gpio_reuse = false)
 {
     if (h->profile == RtlProfileId::BlogV4L) {
         const auto plan = measured_v4l_frontend_plan(rf_hz, h->bias_tee_want,
@@ -2061,7 +2101,10 @@ static esp_err_t run_band_frontend(esp_rtl_sdr_handle *h, uint32_t rf_hz)
             {0x3003, 0x0210, 0x40, 1, {plan.gpoe}},
             {0x3001, 0x0210, 0x40, 1, {plan.gpo}},
         };
-        esp_err_t err = run_records(h, gpio, std::size(gpio));
+        const bool experiment = hot_gpio_reuse &&
+            (h->cfg.ep0_experiment_flags & ESP_RTL_SDR_EP0_EXPERIMENT_V4L_GPIO_REUSE) != 0;
+        esp_err_t err = experiment ? run_v4l_gpio_experiment(h, gpio)
+                                   : run_records(h, gpio, std::size(gpio));
         if (err == ESP_OK) {
             err = run_record(h, measured_v4_ir_reg_write(0x05, plan.reg05), false);
         }
@@ -2659,6 +2702,7 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h)
      * hop because each retune takes ~188 ms. Nobody had measured which
      * phase that is. */
     const int64_t t_rt0 = esp_timer_get_time();
+    RTL_LOGD(h, "ep0 retune begin");
     int64_t t_drained = t_rt0, t_tuned = t_rt0, t_frontend = t_rt0, t_fifo = t_rt0;
 
     const uint32_t grace_ms = h->cfg.retune_drain_grace_ms ? h->cfg.retune_drain_grace_ms : 800;
@@ -2724,7 +2768,8 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h)
     } else {
         err = run_profile_tune(h, tune_hz, h->frequency_hz);
         t_tuned = esp_timer_get_time();
-        if (err == ESP_OK) err = run_band_frontend(h, tune_hz);
+        if (err == ESP_OK) err = run_band_frontend(h, tune_hz, new_rate == 0 &&
+                                                 h->frequency_hz > 28800000u && tune_hz > 28800000u);
     }
     t_frontend = esp_timer_get_time();
     if (err == ESP_OK) {

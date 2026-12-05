@@ -307,6 +307,7 @@ esp_err_t esp_rtl_sdr_config_validate(const esp_rtl_sdr_config_t *config)
     local.struct_size = sizeof(local);
 
     if (local.retune_drain_grace_ms > 800u) return ESP_ERR_INVALID_ARG;
+    if (local.ep0_experiment_flags & ~ESP_RTL_SDR_EP0_EXPERIMENT_V4L_GPIO_REUSE) return ESP_ERR_INVALID_ARG;
     if (!is_xfer_bytes_ok(local.transfer_bytes)) {
         return ESP_ERR_INVALID_ARG;
     }

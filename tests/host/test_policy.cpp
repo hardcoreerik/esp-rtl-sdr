@@ -490,6 +490,12 @@ static void test_config_validate(void)
     EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_OK);
 
     EXPECT_EQ_U(cfg.retune_drain_grace_ms, 0);
+    EXPECT_EQ_U(cfg.ep0_experiment_flags, 0);
+    cfg.ep0_experiment_flags = ESP_RTL_SDR_EP0_EXPERIMENT_V4L_GPIO_REUSE;
+    EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_OK);
+    cfg.ep0_experiment_flags = 2;
+    EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_ERR_INVALID_ARG);
+    cfg.ep0_experiment_flags = 0;
     cfg.retune_drain_grace_ms = 5;
     EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_OK);
     cfg.retune_drain_grace_ms = 800;

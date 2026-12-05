@@ -12,6 +12,7 @@ extern bool bench_enable_power(void);
 static uint8_t iq[32768];
 static bool run_started;
 static unsigned grace_ms, guard_us;
+static bool gpio_reuse;
 
 static void run(unsigned rate, unsigned size, unsigned count, unsigned fa, unsigned fb,
                 unsigned hops, int oa, int ob, bool rf)
@@ -31,10 +32,11 @@ static void run(unsigned rate, unsigned size, unsigned count, unsigned fa, unsig
     cfg.delivery_mode=ESP_RTL_SDR_DELIVERY_READ;
     cfg.transfer_bytes=size; cfg.transfer_count=count;
     cfg.retune_drain_grace_ms=grace_ms;
+    if (gpio_reuse) cfg.ep0_experiment_flags=ESP_RTL_SDR_EP0_EXPERIMENT_V4L_GPIO_REUSE;
     cfg.pull_ring_bytes=0;
     esp_rtl_sdr_handle_t h=NULL;
     unsigned completed=0, failures=0;
-    printf("BENCH BEGIN rate=%u bytes=%u count=%u fa=%" PRIu32 " fb=%" PRIu32 " hops=%u rf=%d oa=%d ob=%d grace_ms=%u guard_us=%u\n",rate,size,count,a,b,hops,rf,oa,ob,grace_ms,guard_us);
+    printf("BENCH BEGIN rate=%u bytes=%u count=%u fa=%" PRIu32 " fb=%" PRIu32 " hops=%u rf=%d oa=%d ob=%d grace_ms=%u guard_us=%u gpio_reuse=%d\n",rate,size,count,a,b,hops,rf,oa,ob,grace_ms,guard_us,gpio_reuse);
     esp_err_t e=esp_rtl_sdr_install(&cfg,&h);
     if (e!=ESP_OK) { printf("BENCH ERROR install=%d\n",(int)e); failures++; goto done; }
     esp_rtl_sdr_acquisition_config_t acq; esp_rtl_sdr_acquisition_config_default(&acq);
@@ -119,7 +121,7 @@ done:
 void app_main(void)
 {
     char line[160]; size_t used=0; bool overflow=false;
-    puts("BENCH READY: RUN rate bytes count freqA freqB hops [toneOffsetA toneOffsetB]; GRACE ms; GUARD us; TRACE ON/OFF");
+    puts("BENCH READY: RUN rate bytes count freqA freqB hops [toneOffsetA toneOffsetB]; GRACE ms; GUARD us; GPIO_REUSE ON/OFF; TRACE ON/OFF");
     if (!bench_enable_power()) { puts("BENCH ERROR Tab5 USB power"); return; }
     puts("BENCH VBUS: Tab5 latch or external supply; voltage not measured. One RUN per boot.");
     for (;;) {
@@ -136,9 +138,11 @@ void app_main(void)
                     run(rate,size,count,a,b,hops,0,0,false);
                 else if (sscanf(line,"GRACE %u %n",&rate,&consumed)==1 && line[consumed]==0 && rate<=800 && !run_started) { grace_ms=rate; printf("BENCH GRACE %u\n",rate); }
                 else if (sscanf(line,"GUARD %u %n",&rate,&consumed)==1 && line[consumed]==0 && rate<=1000000 && !run_started) { guard_us=rate; printf("BENCH GUARD %u\n",rate); }
+                else if (!run_started && !strcmp(line,"GPIO_REUSE ON")) { gpio_reuse=true; puts("BENCH GPIO_REUSE ON"); }
+                else if (!run_started && !strcmp(line,"GPIO_REUSE OFF")) { gpio_reuse=false; puts("BENCH GPIO_REUSE OFF"); }
                 else if (!strcmp(line,"TRACE ON")) { esp_log_level_set("esp_rtl_sdr",ESP_LOG_DEBUG); puts("BENCH TRACE ON"); }
                 else if (!strcmp(line,"TRACE OFF")) { esp_log_level_set("esp_rtl_sdr",ESP_LOG_INFO); puts("BENCH TRACE OFF"); }
-                else puts("BENCH ERROR expected RUN, GRACE 0..800, GUARD 0..1000000 before RUN, or TRACE ON/OFF");
+                else puts("BENCH ERROR expected RUN, GRACE 0..800, GUARD 0..1000000 and GPIO_REUSE ON/OFF before RUN, or TRACE ON/OFF");
             }
             used=0; overflow=false;
         } else if (used+1<sizeof(line) && !overflow) line[used++]=(char)c;

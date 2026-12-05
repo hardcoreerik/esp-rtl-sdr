@@ -1853,3 +1853,11 @@ and capability/cache rules; this change does not move DMA memory into PSRAM.
 ### Experimental scanner acquisition metadata
 
 See [Scanner acquisition contract](SCANNER_ACQUISITION_CONTRACT.md) for esp_rtl_sdr_retune_timing_t, tuning_generation, settling_guard_us and the guard flags. These structures require consumers to rebuild against the same header. Guard-passed is not a physical RF-validity assertion.
+
+### Live sample-rate change (merged scanner dependency)
+
+esp_rtl_sdr_set_sample_rate_live(handle, sample_rate_sps) changes an active stream through the drained retune transaction, discards old-rate pull samples, creates a new acquisition epoch and emits RATE_CHANGED then RETUNED on success. A request from a callback is deferred. Non-streaming calls return NOT_STREAMING. See the public header for full contract.
+
+### Experimental EP0 configuration
+
+The append-only ep0_experiment_flags field defaults to zero. ESP_RTL_SDR_EP0_EXPERIMENT_V4L_GPIO_REUSE enables the experimental V4L native-band GPIO triplet shadow; see [EP0 optimization](EP0_OPTIMIZATION.md). No new function is required.

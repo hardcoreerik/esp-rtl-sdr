@@ -710,7 +710,13 @@ typedef struct {
      * Earlier use of existing halt/flush/clear fallback; no relaxation of live-URB ownership.
      * No hardware acceptance yet for shortened grace. Sideband/stop unaffected. */
     uint32_t retune_drain_grace_ms;
+    /** Opt-in EP0 experiments, zero = existing behavior. See ESP_RTL_SDR_EP0_EXPERIMENT_* flags. */
+    uint64_t ep0_experiment_flags;
 } esp_rtl_sdr_config_t;
+
+/** V4L native-band hot retunes only: reuse a successfully written, identical GPIO triplet.
+ * Experimental, not RF-verified; no cold-start, PLL, tuner register or FIFO suppression. */
+#define ESP_RTL_SDR_EP0_EXPERIMENT_V4L_GPIO_REUSE (1ull << 0)
 
 typedef struct {
     size_t struct_size; /**< sizeof(esp_rtl_sdr_stream_config_t) at app compile time */

@@ -18,6 +18,7 @@ def main():
     p.add_argument("--guard",type=int,default=0,help="application-selected settling guard in microseconds")
     p.add_argument("--tones",type=int,nargs=2)
     p.add_argument("--trace",action="store_true")
+    p.add_argument("--gpio-reuse",action="store_true",help="experimental V4L hot-retune GPIO replay suppression")
     p.add_argument("--timeout",type=float,default=600)
     p.add_argument("--log",type=Path)
     a=p.parse_args()
@@ -43,6 +44,7 @@ def main():
         send("TRACE ON" if a.trace else "TRACE OFF")
         send(f"GRACE {a.grace}")
         send(f"GUARD {a.guard}")
+        if a.gpio_reuse: send("GPIO_REUSE ON")
         send(args)
         deadline=time.monotonic()+a.timeout
         pending=b""

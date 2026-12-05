@@ -60,3 +60,7 @@ Reset before the next configuration. Repeat with --grace 5 and a different log n
 Send GUARD 10000 before RUN to exercise an example 10 ms observed-sample exclusion guard. This value is a lab input, not a validated default. GUARD 0 disables it (settling unknown). The benchmark checks generation advancement and ordered phase timestamps, emits BENCH PHASE and reports guard_passed_us separately from the conducted RF witness. The capture utility supports --guard 10000. See ../../docs/SCANNER_ACQUISITION_CONTRACT.md.
 
 Single-receiver higher-rate retune tests: use RUN 2560000 16384 6 453000000 453012500 10 and RUN 3200000 16384 6 453000000 453012500 10 after baseline passes. These are retune tests, not sustained throughput or loss-free certification.
+
+### Experimental V4L GPIO replay suppression
+
+Before RUN, select GPIO_REUSE ON or GPIO_REUSE OFF (default). The capture script accepts --gpio-reuse. TRACE ON includes EP0 retune boundaries and skipped GPIO count; summarize with tests/scripts/summarize_ep0.py. Use paired trace-off measurements for latency. See ../../docs/EP0_OPTIMIZATION.md. This is experimental, not RF verified.

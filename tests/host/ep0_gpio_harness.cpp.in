@@ -1,0 +1,126 @@
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include "esp_rtl_sdr.h"
+#include "rtl_usb_guard.hpp"
+#include "rtl_ep0_gpio_cache.hpp"
+#include "rtl_control.hpp"
+enum class RtlProfileId { BlogV4L, Other };
+using usb_device_handle_t=void*;
+using TickType_t=unsigned;
+enum { USB_TRANSFER_STATUS_COMPLETED, USB_TRANSFER_STATUS_STALL, USB_TRANSFER_STATUS_ERROR };
+#define ESP_FAIL -1
+#define pdTRUE 1
+#define portMAX_DELAY 0xffffffffu
+#define pdMS_TO_TICKS(x) (x)
+#define USB_BM_REQUEST_TYPE_DIR_IN 0x80
+#define RTL_LOGD(...) ((void)0)
+#define RTL_LOGW(...) ((void)0)
+#define RTL_LOGE(...) ((void)0)
+struct usb_setup_packet_t { uint8_t bmRequestType, bRequest; uint16_t wValue,wIndex,wLength; };
+static constexpr size_t kCtrlXferBytes=72;
+static_assert(sizeof(usb_setup_packet_t)==8);
+struct usb_transfer_t {
+    uint8_t data_buffer[72]{};
+    int num_bytes=0, status=0, actual_num_bytes=0;
+    unsigned timeout_ms=0, bEndpointAddress=0;
+    void *device_handle=nullptr,*context=nullptr;
+    void (*callback)(usb_transfer_t*)=nullptr;
+};
+struct esp_rtl_sdr_handle {
+    esp_rtl_sdr_config_t cfg{};
+    RtlProfileId profile=RtlProfileId::BlogV4L;
+    rtl_ep0::V4LGpioCache v4l_gpio_cache;
+    void *dev=reinterpret_cast<void*>(1), *client=nullptr, *client_task=reinterpret_cast<void*>(1);
+    void *ctrl_mutex=reinterpret_cast<void*>(2), *ctrl_sem=reinterpret_cast<void*>(3);
+    std::atomic<bool> ctrl_inflight{false};
+    bool streaming=true, device_gone=false, ctrl_stall=false;
+    esp_err_t ctrl_status=ESP_FAIL;
+    uint16_t ctrl_data_len=0;
+    int64_t ctrl_callback_us=0;
+    usb_transfer_t *ctrl_xfer=nullptr;
+};
+static bool sem=false, locked=false, timeout=false, submit_fail=false;
+static int next_status=USB_TRANSFER_STATUS_COMPLETED, fail_at=-1;
+static int64_t now=1;
+static std::vector<usb_setup_packet_t> wire;
+static unsigned submissions=0;
+static int xSemaphoreTake(void *s,unsigned) {
+    if (s==reinterpret_cast<void*>(2)) { if(locked) std::abort(); locked=true; return pdTRUE; }
+    if (sem) {sem=false; return pdTRUE;} return 0;
+}
+static void xSemaphoreGive(void *s) {
+    if(s==reinterpret_cast<void*>(2)) {if(!locked) std::abort();locked=false;} else sem=true;
+}
+static void *xTaskGetCurrentTaskHandle() {return nullptr;}
+static TickType_t xTaskGetTickCount() {return static_cast<TickType_t>(now);}
+static int64_t esp_timer_get_time() {return now++;}
+static void vTaskDelay(unsigned n) {now+=n;}
+static int usb_host_client_handle_events(void*,unsigned) {return 0;}
+static esp_err_t usb_host_transfer_submit_control(void*,usb_transfer_t *x) {
+    if(!locked) std::abort();
+    ++submissions;
+    wire.push_back(*reinterpret_cast<usb_setup_packet_t*>(x->data_buffer));
+    if(submit_fail) return ESP_FAIL;
+    if(timeout) return ESP_OK;
+    x->status=(static_cast<int>(submissions)==fail_at)?USB_TRANSFER_STATUS_ERROR:next_status;
+    next_status=USB_TRANSFER_STATUS_COMPLETED;
+    x->actual_num_bytes=x->num_bytes;
+    x->callback(x);
+    return ESP_OK;
+}
+// ACTUAL_EP0
+#define CHECK(x) do {if(!(x)){std::printf("FAIL %d: %s\n",__LINE__,#x);return 1;}} while(0)
+int main() {
+    esp_rtl_sdr_handle h; usb_transfer_t x; h.ctrl_xfer=&x;
+    h.cfg.control_timeout_ms=100; h.cfg.ep0_experiment_flags=ESP_RTL_SDR_EP0_EXPERIMENT_V4L_GPIO_REUSE;
+    RtlControlRecord gpio[3]={{0x3004,0x0210,0x40,1,{6}},{0x3003,0x0210,0x40,1,{0x39}},{0x3001,0x0210,0x40,1,{0x38}}};
+    auto ctrl=[&](uint8_t bm,uint16_t val,uint16_t idx,const uint8_t *d,uint16_t n,bool expected=false) {
+        xSemaphoreTake(h.ctrl_mutex,portMAX_DELAY);
+        auto e=ctrl_transfer_locked(&h,h.dev,bm,0,val,idx,d,n,expected,nullptr,0);
+        xSemaphoreGive(h.ctrl_mutex);return e;
+    };
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==3);
+    CHECK(wire[0].wValue==0x3004 && wire[1].wValue==0x3003 && wire[2].wValue==0x3001);
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==3);
+    uint8_t rep=0x18, tuner[2]={0x15,0x6f}, fifo[2]={0x10,0x02}, zero[2]={0,0};
+    CHECK(ctrl(0x40,0x0120,0x0011,&rep,1)==ESP_OK);
+    CHECK(ctrl(0xc0,0x0120,0x000a,nullptr,1)==ESP_OK);
+    CHECK(ctrl(0x40,0x0034,0x0610,tuner,2)==ESP_OK);
+    CHECK(ctrl(0xc0,0x0034,0x0600,nullptr,5)==ESP_OK);
+    CHECK(ctrl(0x40,0x2148,0x0110,fifo,2)==ESP_OK && ctrl(0x40,0x2148,0x0110,zero,2)==ESP_OK);
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==9);
+    gpio[2].data[0]=0x39; // bias changed; full ordered tuple required
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==12);
+    CHECK(ctrl(0x40,0x3001,0x0210,&rep,1)==ESP_OK); // sideband GPIO write invalidates
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==16);
+    CHECK(ctrl(0x40,0x9f20,0x0011,&rep,1)==ESP_OK); // other demod control invalidates
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==20);
+    next_status=USB_TRANSFER_STATUS_STALL;
+    CHECK(ctrl(0xc0,0x0034,0x0600,nullptr,1,true)==ESP_OK);
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==24);
+    next_status=USB_TRANSFER_STATUS_STALL;
+    CHECK(ctrl(0xc0,0x0034,0x0600,nullptr,1)==ESP_OK); // retry success still invalidates
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==29);
+    gpio[2].data[0]=0x18; fail_at=static_cast<int>(submissions)+2;
+    CHECK(run_v4l_gpio_experiment(&h,gpio)!=ESP_OK && submissions==31);
+    fail_at=-1;
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==34);
+    submit_fail=true;
+    CHECK(ctrl(0x40,0x0034,0x0610,tuner,2)!=ESP_OK);submit_fail=false;
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==38);
+    timeout=true;
+    CHECK(ctrl(0x40,0x0034,0x0610,tuner,2)!=ESP_OK);
+    CHECK(run_v4l_gpio_experiment(&h,gpio)!=ESP_OK && submissions==39 && h.ctrl_inflight);
+    timeout=false;x.status=USB_TRANSFER_STATUS_COMPLETED;x.callback(&x);
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==42);
+    h.device_gone=true;
+    CHECK(run_v4l_gpio_experiment(&h,gpio)!=ESP_OK && submissions==42);
+    h.device_gone=false;h.dev=reinterpret_cast<void*>(9);
+    CHECK(run_v4l_gpio_experiment(&h,gpio)==ESP_OK && submissions==45);
+    h.streaming=false;
+    CHECK(run_v4l_gpio_experiment(&h,gpio)!=ESP_OK && submissions==45);
+    std::puts("actual EP0 transfer and V4L GPIO experiment: ordered writes, skip, retry, failure, timeout, lifecycle and invalidation passed");
+}

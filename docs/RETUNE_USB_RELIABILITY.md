@@ -141,4 +141,3 @@ DV_DRIVER_RELIABILITY_HANDOFF.md. Exact checkpoint excerpts and source
 SHA256 values are archived in docs/validation/tab5-retune-2026-12-05.json
 in the driver repository. Next: repeat baseline on 7760112, then smaller
 transfer geometries and conducted reception A/B. No production default change.
-

@@ -2268,6 +2268,16 @@ static void retire_bulk_urb(esp_rtl_sdr_handle *h)
     h->live_urbs.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+static void bulk_note_completion_error(esp_rtl_sdr_handle *h, usb_transfer_t *xfer)
+{
+    if (xfer->status != USB_TRANSFER_STATUS_COMPLETED &&
+        h->streaming && !h->device_gone &&
+        (xfer->status != USB_TRANSFER_STATUS_CANCELED || !h->pause_resubmit)) {
+        // A failed transfer is never submitted again from the callback.
+        h->ep_stall_recover = true;
+    }
+}
+
 static void bulk_resubmit_or_retire(esp_rtl_sdr_handle *h, usb_transfer_t *xfer)
 {
     if (h->streaming && !h->pause_resubmit && !h->device_gone && !h->ep_stall_recover &&
@@ -2288,6 +2298,7 @@ static void bulk_cb(usb_transfer_t *xfer)
         return;
     }
 
+    bulk_note_completion_error(h, xfer);
     esp_rtl_sdr_sample_meta_t observed{};
     if (h->acquisition) {
         if ((xfer->status != USB_TRANSFER_STATUS_COMPLETED && xfer->status != USB_TRANSFER_STATUS_CANCELED) ||
@@ -2312,12 +2323,6 @@ static void bulk_cb(usb_transfer_t *xfer)
                 RTL_LOGE(h,"acquisition rejected malformed or exhausted sample timeline; stop/restart required");
             }
         }
-    }
-    if (xfer->status != USB_TRANSFER_STATUS_COMPLETED &&
-        h->streaming && !h->device_gone &&
-        (xfer->status != USB_TRANSFER_STATUS_CANCELED || !h->pause_resubmit)) {
-        // A failed transfer is never submitted again from the callback.
-        h->ep_stall_recover = true;
     }
     h->usb_xfer_count++;
     if (xfer->status == USB_TRANSFER_STATUS_TIMED_OUT) {
@@ -2566,6 +2571,11 @@ static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
             return ESP_RTL_SDR_ERR_USB;
         }
     }
+    // A callback can retire the last submitted URB before submit returns.
+    if (!h->streaming || h->device_gone || h->ep_stall_recover || h->live_urbs == 0) {
+        bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume completion failed");
+        return ESP_RTL_SDR_ERR_USB;
+    }
     return ESP_OK;
 }
 
@@ -2576,7 +2586,8 @@ static constexpr uint32_t kEpRecoverAttempts = 8;
 
 static void bulk_recover_stall(esp_rtl_sdr_handle *h)
 {
-    if (!h || !h->bulk || !h->streaming || h->device_gone || !h->ep_stall_recover) return;
+    if (!h || !h->bulk || !h->streaming || h->device_gone || !h->ep_stall_recover ||
+        h->start_inflight.load(std::memory_order_acquire)) return;
     if (h->ep0_sideband_busy.exchange(true)) return;
     h->pause_resubmit = true;
     acquisition_interrupt(h, ESP_RTL_SDR_ACQ_USB_ERROR);
@@ -3035,16 +3046,19 @@ static void delivery_task_fn(void *arg)
     auto *h = static_cast<esp_rtl_sdr_handle *>(arg);
     while (h->tasks_run) {
         /* A halted bulk IN endpoint can only be cleared from a task. */
-        if (h->streaming && h->ep_stall_recover && !h->pause_resubmit &&
+        if (!h->start_inflight.load(std::memory_order_acquire) &&
+            h->streaming && h->ep_stall_recover && !h->pause_resubmit &&
             !h->retune_busy && !h->ep0_sideband_busy) {
             bulk_recover_stall(h);
         }
         /* Async EP0 off the USB client task (retune first, then gain/bias). */
-        if (h->streaming && (h->pending_retune_hz != 0 || h->pending_rate_sps != 0) && !h->retune_busy &&
+        if (!h->start_inflight.load(std::memory_order_acquire) &&
+            h->streaming && (h->pending_retune_hz != 0 || h->pending_rate_sps != 0) && !h->retune_busy &&
             !h->ep0_sideband_busy) {
             (void)apply_pending_retune(h);
         }
-        if (h->streaming && !h->retune_busy && !h->ep0_sideband_busy &&
+        if (!h->start_inflight.load(std::memory_order_acquire) &&
+            h->streaming && !h->retune_busy && !h->ep0_sideband_busy &&
             (h->pending_gain || h->pending_bias || h->pending_gain_mode ||
              h->pending_rtl_agc || h->pending_bandwidth)) {
             (void)apply_pending_sideband_ep0(h);
@@ -5009,6 +5023,11 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
             }
             if (handle->device_gone) {
                 ret = ESP_RTL_SDR_ERR_NO_DEVICE;
+                break;
+            }
+            if (!handle->streaming || handle->ep_stall_recover) {
+                RTL_LOGE(handle, "bulk startup completion failed");
+                ret = ESP_RTL_SDR_ERR_USB;
                 break;
             }
             handle->state = ESP_RTL_SDR_STATE_STREAMING;

@@ -1,0 +1,70 @@
+#include <atomic>
+#include <cstdio>
+#include "esp_rtl_sdr_acquisition.h"
+#define RTL_LOGW(...) ((void)0)
+#define RTL_LOGE(...) ((void)0)
+enum {USB_TRANSFER_STATUS_COMPLETED,USB_TRANSFER_STATUS_ERROR,USB_TRANSFER_STATUS_CANCELED};
+struct usb_transfer_t {
+    int status=USB_TRANSFER_STATUS_COMPLETED;
+    void *device_handle=nullptr,*context=nullptr;
+    unsigned bEndpointAddress=0,num_bytes=0;
+    void (*callback)(usb_transfer_t*)=nullptr;
+};
+struct esp_rtl_sdr_handle {
+    std::atomic<unsigned> live_urbs{0};
+    bool streaming=true,pause_resubmit=false,device_gone=false,ep_stall_recover=false;
+    esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
+    esp_err_t last_error=ESP_OK;
+    void *bulk_done_sem=nullptr,*dev=reinterpret_cast<void*>(1);
+    usb_transfer_t **bulk=nullptr;
+    unsigned bulk_num=0,bulk_len=4096;
+};
+static unsigned submissions,signals,interrupts,fail_at,error_at;
+static bool ownership_visible=true;
+static void xSemaphoreGive(void*){++signals;}
+static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){++interrupts;}
+static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*){h->streaming=false;h->pause_resubmit=true;h->state=ESP_RTL_SDR_STATE_FAULT;h->last_error=err;}
+static void bulk_cb(usb_transfer_t*);
+static esp_err_t usb_host_transfer_submit(usb_transfer_t*x){
+    ++submissions;
+    auto*h=static_cast<esp_rtl_sdr_handle*>(x->context);
+    if(!h->live_urbs)ownership_visible=false;
+    if(submissions==fail_at)return ESP_ERR_INVALID_STATE;
+    if(submissions==error_at){x->status=USB_TRANSFER_STATUS_ERROR;bulk_cb(x);}
+    return ESP_OK;
+}
+// ACTUAL_OWNERSHIP
+static void bulk_cb(usb_transfer_t*x){auto*h=static_cast<esp_rtl_sdr_handle*>(x->context);bulk_note_completion_error(h,x);bulk_resubmit_or_retire(h,x);}
+#define CHECK(x) do{if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);return 1;}}while(0)
+static void reset(esp_rtl_sdr_handle&h,usb_transfer_t&a,usb_transfer_t&b){
+    h.live_urbs=0;h.streaming=true;h.pause_resubmit=false;h.device_gone=false;h.ep_stall_recover=false;
+    h.state=ESP_RTL_SDR_STATE_STREAMING;h.last_error=ESP_OK;
+    a.status=b.status=USB_TRANSFER_STATUS_COMPLETED;
+    submissions=signals=interrupts=fail_at=error_at=0;ownership_visible=true;
+}
+int main(){
+    esp_rtl_sdr_handle h;usb_transfer_t a,b;usb_transfer_t*pool[]={&a,&b};h.bulk=pool;h.bulk_num=2;a.context=b.context=&h;
+    reset(h,a,b);h.live_urbs=1;bulk_cb(&a);
+    CHECK(submissions==1&&h.live_urbs==1&&!signals&&ownership_visible);
+    a.status=USB_TRANSFER_STATUS_ERROR;bulk_cb(&a);
+    CHECK(submissions==1&&h.live_urbs==0&&signals==1&&h.ep_stall_recover);
+    b.status=USB_TRANSFER_STATUS_COMPLETED;h.live_urbs=1;bulk_cb(&b);
+    CHECK(submissions==1&&h.live_urbs==0&&signals==2);
+    reset(h,a,b);h.live_urbs=1;h.pause_resubmit=true;a.status=USB_TRANSFER_STATUS_CANCELED;bulk_cb(&a);
+    CHECK(!submissions&&!h.live_urbs&&!h.ep_stall_recover);
+    reset(h,a,b);h.live_urbs=1;a.status=USB_TRANSFER_STATUS_CANCELED;bulk_cb(&a);
+    CHECK(!submissions&&!h.live_urbs&&h.ep_stall_recover);
+    reset(h,a,b);h.live_urbs=1;fail_at=1;bulk_cb(&a);
+    CHECK(submissions==1&&!h.live_urbs&&h.ep_stall_recover&&interrupts==1);
+    reset(h,a,b);h.live_urbs=1;
+    CHECK(bulk_resume(&h)!=ESP_OK&&h.live_urbs==1&&!submissions&&!h.streaming);
+    reset(h,a,b);fail_at=2;
+    CHECK(bulk_resume(&h)!=ESP_OK&&h.live_urbs==1&&submissions==2&&!h.streaming&&ownership_visible);
+    reset(h,a,b);error_at=1;
+    CHECK(bulk_resume(&h)!=ESP_OK&&!h.live_urbs&&submissions==1&&!h.streaming&&ownership_visible);
+    reset(h,a,b);error_at=2;
+    CHECK(bulk_resume(&h)!=ESP_OK&&h.live_urbs==1&&submissions==2&&!h.streaming&&ownership_visible);
+    reset(h,a,b);
+    CHECK(bulk_resume(&h)==ESP_OK&&h.live_urbs==2&&submissions==2&&ownership_visible);
+    std::puts("actual bulk resubmit/ownership: callback failures, cancellation, early completion and partial resume passed");
+}

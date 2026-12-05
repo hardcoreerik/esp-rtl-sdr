@@ -1,5 +1,6 @@
 #include "esp_rtl_sdr_acquisition.h"
 #include <cstdio>
+#include <atomic>
 #define RTL_LOGE(...) ((void)0)
 #define RTL_LOGW(...) ((void)0)
 struct Gate { bool held=false; bool exchange(bool b){bool old=held;held=b;return old;} void operator=(bool b){held=b;} };
@@ -7,6 +8,7 @@ struct esp_rtl_sdr_handle {
     void *bulk=reinterpret_cast<void*>(1), *dev=reinterpret_cast<void*>(2);
     bool ep_stall_recover=true, streaming=true, pause_resubmit=false,device_gone=false;
     Gate ep0_sideband_busy;
+    struct StartFlag { bool active=false; bool load(std::memory_order) const { return active; } } start_inflight;
     uint32_t ep_recoveries=0,ep_recoveries_at_data=0,live_urbs=2;
     esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
     esp_err_t last_error=ESP_OK;
@@ -37,5 +39,7 @@ int main(){
     CHECK(!resumed && flushes==1 && clears==1 && !h.streaming && !h.live_urbs);
     reset(h);h.ep0_sideband_busy=true;bulk_recover_stall(&h);
     CHECK(!resumed && !flushes && h.streaming && h.ep0_sideband_busy.held);
+    reset(h);h.start_inflight.active=true;bulk_recover_stall(&h);
+    CHECK(!resumed && !flushes && h.streaming && !h.ep0_sideband_busy.held);
     return 0;
 }

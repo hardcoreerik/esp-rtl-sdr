@@ -4,13 +4,13 @@
 #include "esp_rtl_sdr_acquisition.h"
 using TickType_t=uint32_t;
 struct esp_rtl_sdr_handle {
-    bool streaming=true, pause_resubmit=false, ep_stall_recover=false;
+    bool streaming=true, pause_resubmit=false, ep_stall_recover=false,device_gone=false;
     uint32_t live_urbs=3;
     void *dev=reinterpret_cast<void*>(1);
     esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
     esp_err_t last_error=ESP_OK;
 };
-static TickType_t ticks,natural_done,flush_done,error_at;
+static TickType_t ticks,natural_done,flush_done,error_at,detach_at;
 static unsigned calls,interrupts;
 static bool flushed,flush_fail;
 static esp_rtl_sdr_handle *active;
@@ -21,6 +21,7 @@ static esp_rtl_sdr_handle *active;
 static TickType_t xTaskGetTickCount(){return ticks;}
 static void vTaskDelay(TickType_t ms){
     ticks+=ms;
+    if(ticks>=detach_at) active->device_gone=true;
     if(ticks>=error_at) active->ep_stall_recover=true;
     if ((!flushed && ticks>=natural_done)||(flushed && ticks>=flush_done)) active->live_urbs=0;
 }
@@ -32,7 +33,7 @@ static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){++interrupts;}
 // ACTUAL_DRAIN
 static void reset(esp_rtl_sdr_handle&h,unsigned natural,unsigned after_flush){
     h={}; active=&h;ticks=0;calls=interrupts=0;flushed=flush_fail=false;
-    natural_done=natural;flush_done=after_flush;error_at=10000;
+    natural_done=natural;flush_done=after_flush;error_at=detach_at=10000;
 }
 int main(){
     esp_rtl_sdr_handle h;
@@ -45,6 +46,10 @@ int main(){
     assert(!h.streaming && h.state==ESP_RTL_SDR_STATE_FAULT && h.last_error==ESP_RTL_SDR_ERR_TIMEOUT && interrupts==1);
     reset(h,10000,10000);error_at=7;
     assert(!bulk_pause_and_drain(&h,2) && ticks==7 && calls==0 && h.streaming && h.ep_stall_recover && !h.pause_resubmit);
+    reset(h,10000,10000);detach_at=7;
+    assert(!bulk_pause_and_drain(&h,2) && ticks==7 && calls==0 && h.device_gone);
+    reset(h,10000,10000);h.live_urbs=0;h.device_gone=true;
+    assert(!bulk_pause_and_drain(&h,2) && calls==0);
     reset(h,10000,10000);h.live_urbs=0;
     assert(bulk_pause_and_drain(&h,2) && ticks==0 && calls==0);
     reset(h,10000,10000);h.streaming=false;

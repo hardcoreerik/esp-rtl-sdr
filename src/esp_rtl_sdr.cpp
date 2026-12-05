@@ -2480,7 +2480,7 @@ static bool wait_bulk_idle(esp_rtl_sdr_handle *h, uint32_t ms, bool stop_on_erro
     const TickType_t start = xTaskGetTickCount();
     const TickType_t ticks = pdMS_TO_TICKS(ms);
     const TickType_t wait = ms && !ticks ? 1 : ticks;
-    while (h->live_urbs != 0 && (!stop_on_error || (!h->ep_stall_recover && h->streaming)) &&
+    while (h->live_urbs != 0 && (!stop_on_error || (!h->ep_stall_recover && h->streaming && !h->device_gone)) &&
            xTaskGetTickCount() - start < wait) {
         vTaskDelay(1);
     }
@@ -2522,7 +2522,7 @@ static void bulk_stream_fault(esp_rtl_sdr_handle *h, esp_err_t err, const char *
  * The original 800ms hard natural wait bounds the operation. */
 static bool bulk_pause_and_drain(esp_rtl_sdr_handle *h, uint32_t natural_ms = 800)
 {
-    if (!h || !h->streaming) return false;
+    if (!h || !h->streaming || h->device_gone) return false;
     h->pause_resubmit = true;
     const uint32_t grace = natural_ms && natural_ms < 800 ? natural_ms : 800;
     bool drained = wait_bulk_idle(h, grace, true);
@@ -2530,6 +2530,7 @@ static bool bulk_pause_and_drain(esp_rtl_sdr_handle *h, uint32_t natural_ms = 80
         RTL_LOGD(h, "bulk natural drain exceeded grace=%u; waiting without endpoint halt", (unsigned)grace);
         drained = wait_bulk_idle(h, 800 - grace, true);
     }
+    if (h->device_gone) return false;
     if (h->ep_stall_recover && h->streaming) {
         // Leave queued control request for after actual error recovery.
         h->pause_resubmit = false;
@@ -4253,7 +4254,8 @@ esp_err_t esp_rtl_sdr_uninstall(esp_rtl_sdr_handle_t handle)
         if (!lk.ok()) {
             return ESP_RTL_SDR_ERR_TIMEOUT;
         }
-        if (handle->uninstall_active) return ESP_RTL_SDR_ERR_BUSY;
+        if (handle->uninstall_active || handle->start_inflight.load(std::memory_order_acquire))
+            return ESP_RTL_SDR_ERR_BUSY;
         const uint32_t depth = __atomic_load_n(&handle->in_callback_depth, __ATOMIC_SEQ_CST);
         const TaskHandle_t cb = __atomic_load_n(&handle->callback_task, __ATOMIC_SEQ_CST);
         if (esp_rtl_sdr_caller_is_event_callback(depth, cb, xTaskGetCurrentTaskHandle())) {
@@ -4650,10 +4652,24 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms
         /* Keep pause_resubmit so late bulk_cb does not resubmit. */
     }
 
-    if (drained && h->iface_claimed && h->dev != nullptr) {
+    esp_err_t cleanup_error = drained ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT;
+    if (drained && h->ctrl_inflight.load(std::memory_order_acquire)) {
+        cleanup_error = ESP_RTL_SDR_ERR_TIMEOUT;
+        RTL_LOGW(h, "stop: control transfer still outstanding; retain interface");
+    }
+    if (cleanup_error == ESP_OK && h->iface_claimed && h->dev != nullptr) {
         run_cleanup_best_effort(h, h->bias_kept_across_stop);
-        usb_host_interface_release(h->client, h->dev, 0);
-        h->iface_claimed = false;
+        if (h->ctrl_inflight.load(std::memory_order_acquire)) {
+            cleanup_error = ESP_RTL_SDR_ERR_TIMEOUT;
+            RTL_LOGW(h, "stop: cleanup control still outstanding; retain interface");
+        } else {
+            const esp_err_t released = usb_host_interface_release(h->client, h->dev, 0);
+            if (released == ESP_OK) h->iface_claimed = false;
+            else {
+                cleanup_error = ESP_RTL_SDR_ERR_USB;
+                RTL_LOGE(h, "stop: interface release failed: %s; retain claim", esp_err_to_name(released));
+            }
+        }
     }
 
     if (drained) {
@@ -4667,12 +4683,13 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms
         pull_ring_reset(h);
     }
     h->stream_start_ms = 0;
-    if (drained) {
+    if (cleanup_error == ESP_OK) {
         h->state = ESP_RTL_SDR_STATE_IDLE;
         set_error_unlocked(h, ESP_OK);
     } else {
         h->state = ESP_RTL_SDR_STATE_FAULT;
-        set_error_unlocked(h, ESP_RTL_SDR_ERR_TIMEOUT);
+        h->pause_resubmit = true;
+        set_error_unlocked(h, cleanup_error);
     }
 
     h->ep0_sideband_busy = false;
@@ -4683,7 +4700,7 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms
             emit_after_unlock(h, ESP_RTL_SDR_EVT_STOPPED, nullptr, cb, ctx);
         }
     }
-    return drained ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT;
+    return cleanup_error;
 }
 
 /**
@@ -5048,16 +5065,21 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
         return ESP_OK;
     } while (0);
 
-    (void)stop_stream_internal(handle, 1000);
+    const esp_err_t cleanup_result = stop_stream_internal(handle, 1000);
     HandleLock lk3(handle);
     if (lk3.ok()) {
         if (handle->device_gone) ret = ESP_RTL_SDR_ERR_NO_DEVICE;
-        set_error_unlocked(handle, ret);
-        if (ret == ESP_RTL_SDR_ERR_USB) {
+        if (cleanup_result != ESP_OK) {
+            RTL_LOGE(handle, "start cleanup incomplete: %s (original error=%d)",
+                     esp_err_to_name(cleanup_result), (int)ret);
+            if (!handle->device_gone) ret = cleanup_result;
+            handle->state = ESP_RTL_SDR_STATE_FAULT;
+        } else if (ret == ESP_RTL_SDR_ERR_USB) {
             handle->state = ESP_RTL_SDR_STATE_FAULT;
         } else {
             handle->state = ESP_RTL_SDR_STATE_IDLE;
         }
+        set_error_unlocked(handle, ret);
     }
     return ret;
 }
@@ -5158,7 +5180,10 @@ esp_err_t esp_rtl_sdr_reset(esp_rtl_sdr_handle_t handle)
     /* After timed-out stop (FAULT, live_urbs>0, pool kept): refuse reset so
      * start cannot alloc_bulk_pool -> free_bulk_pool orphan the old array
      * while callbacks may still fire. Caller should retry stop until drain. */
-    if (handle->live_urbs > 0) {
+    if (handle->live_urbs > 0 || handle->iface_claimed ||
+        handle->ctrl_inflight.load(std::memory_order_acquire) ||
+        handle->ep0_sideband_busy.load(std::memory_order_acquire) ||
+        handle->start_inflight.load(std::memory_order_acquire) || handle->device_gone) {
         set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
         return ESP_RTL_SDR_ERR_BUSY;
     }

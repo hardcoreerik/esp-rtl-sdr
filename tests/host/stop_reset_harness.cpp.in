@@ -1,0 +1,69 @@
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include "esp_rtl_sdr.h"
+#define RTL_LOGW(...) ((void)0)
+#define RTL_LOGE(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define pdTRUE 1
+struct esp_rtl_sdr_handle {
+    std::atomic<bool> ep0_sideband_busy{false},ctrl_inflight{false},start_inflight{false};
+    bool streaming=true,pause_resubmit=false,device_gone=false,iface_claimed=true,destroying=false;
+    bool frontend_applied_valid=true,pending_gain=true,pending_gain_mode=true,pending_bias=true,pending_rtl_agc=true,pending_bandwidth=true,bandwidth_applied_valid=true;
+    bool bias_kept_across_stop=false,bias_tee_want=false;
+    unsigned live_urbs=2,pending_retune_hz=100,pending_rate_sps=240000,device_caps=0,bandwidth_requested_hz=0,stream_start_ms=1;
+    esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
+    esp_err_t last_error=ESP_OK;
+    esp_rtl_sdr_config_t cfg{};
+    esp_rtl_sdr_metrics_t metrics{};
+    void *dev=reinterpret_cast<void*>(1),*client=reinterpret_cast<void*>(2),*bulk=reinterpret_cast<void*>(3),*bulk_done_sem=nullptr;
+};
+static unsigned released,freed,cleaned,ring_reset,stopped;
+static bool drain_ok,cleanup_timeout;
+static esp_err_t release_result;
+static int64_t now;
+using esp_rtl_sdr_handle_t=esp_rtl_sdr_handle*;
+static bool handle_ok(esp_rtl_sdr_handle*h){return h!=nullptr;}
+struct HandleLock {HandleLock(esp_rtl_sdr_handle*){} bool ok(){return true;}};
+static void set_error_unlocked(esp_rtl_sdr_handle*h,esp_err_t e){h->last_error=e;}
+static int64_t esp_timer_get_time(){return now;}
+static void vTaskDelay(unsigned n){now+=1000*n;}
+static int xSemaphoreTake(void*,unsigned){return 0;}
+static void rtl_profile_clear_bias_request(bool&b){b=false;}
+static bool drain_live_urbs(esp_rtl_sdr_handle*h,unsigned,unsigned){if(drain_ok)h->live_urbs=0;return drain_ok;}
+static void run_cleanup_best_effort(esp_rtl_sdr_handle*h,bool){++cleaned;if(cleanup_timeout)h->ctrl_inflight=true;}
+static esp_err_t usb_host_interface_release(void*,void*,int){++released;return release_result;}
+static void free_bulk_pool(esp_rtl_sdr_handle*h){++freed;h->bulk=nullptr;}
+static void pull_ring_reset(esp_rtl_sdr_handle*){++ring_reset;}
+static void event(esp_rtl_sdr_event_t,const void*,void*){}
+static void emit_after_unlock(esp_rtl_sdr_handle*,esp_rtl_sdr_event_t,const void*,esp_rtl_sdr_event_cb_t,void*){++stopped;}
+// ACTUAL_STOP_RESET
+#define CHECK(x) do{if(!(x)){std::printf("FAIL %d: %s\n",__LINE__,#x);return 1;}}while(0)
+static void clear(esp_rtl_sdr_handle&h){
+    h.ep0_sideband_busy=false;h.ctrl_inflight=false;h.start_inflight=false;h.streaming=true;h.pause_resubmit=false;h.device_gone=false;h.iface_claimed=true;
+    h.state=ESP_RTL_SDR_STATE_STREAMING;h.live_urbs=2;h.bulk=reinterpret_cast<void*>(3);h.cfg.event_cb=event;
+    released=freed=cleaned=ring_reset=stopped=0;drain_ok=true;cleanup_timeout=false;release_result=ESP_OK;now=0;
+}
+int main(){
+    esp_rtl_sdr_handle h;
+    clear(h);drain_ok=false;
+    CHECK(stop_stream_internal(&h,1000,false)==ESP_RTL_SDR_ERR_TIMEOUT && h.state==ESP_RTL_SDR_STATE_FAULT && h.live_urbs==2 && h.iface_claimed && !released && !freed && !ring_reset);
+    CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
+    clear(h);h.ctrl_inflight=true;
+    CHECK(stop_stream_internal(&h,1000,false)==ESP_RTL_SDR_ERR_TIMEOUT && h.iface_claimed && !released && !cleaned && h.state==ESP_RTL_SDR_STATE_FAULT);
+    CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
+    h.ctrl_inflight=false;CHECK(stop_stream_internal(&h,1000,false)==ESP_OK && !h.iface_claimed && h.state==ESP_RTL_SDR_STATE_IDLE);
+    clear(h);cleanup_timeout=true;
+    CHECK(stop_stream_internal(&h,1000,false)==ESP_RTL_SDR_ERR_TIMEOUT && cleaned==1 && !released && h.iface_claimed);
+    clear(h);release_result=ESP_ERR_INVALID_STATE;
+    CHECK(stop_stream_internal(&h,1000,false)==ESP_RTL_SDR_ERR_USB && h.iface_claimed && h.state==ESP_RTL_SDR_STATE_FAULT && released==1);
+    CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
+    release_result=ESP_OK;CHECK(stop_stream_internal(&h,1000,false)==ESP_OK && !h.iface_claimed && h.state==ESP_RTL_SDR_STATE_IDLE);
+    CHECK(esp_rtl_sdr_reset(&h)==ESP_OK);
+    clear(h);h.state=ESP_RTL_SDR_STATE_FAULT;h.streaming=false;h.live_urbs=0;h.iface_claimed=false;
+    h.ep0_sideband_busy=true;CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
+    h.ep0_sideband_busy=false;h.start_inflight=true;CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
+    h.start_inflight=false;h.device_gone=true;CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
+    h.device_gone=false;CHECK(esp_rtl_sdr_reset(&h)==ESP_OK && h.state==ESP_RTL_SDR_STATE_IDLE);
+    std::puts("actual stop/reset: drain failure, control ownership, release rejection, retry and reset fences passed");
+}

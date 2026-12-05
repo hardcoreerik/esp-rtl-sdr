@@ -1,0 +1,86 @@
+# Reliability review: USB ownership, recovery, and lifecycle
+
+Date: 2026-12-05. Reviewed driver baseline ba20ba3 and reliability commits
+published as e2a8504 and 7760112. Review scope: actual bulk completion,
+retirement, drain/resume, error recovery, start/stop/reset/uninstall,
+disconnect, acquisition metadata and host regression seams. This is a
+source/host review, not a physical HCD reproduction or whole-repository
+formal concurrency proof. No scanner firmware, SDK or hardware changed.
+
+## Findings and disposition
+
+| Severity | Finding | Disposition |
+|---|---|---|
+| High | Startup failure ignored stop/cleanup result and could overwrite FAULT with IDLE for non-USB errors. | Preserve FAULT when cleanup fails; return cleanup error unless detached; log original error. Actual startup failure regression. |
+| High | Stop ignored interface release status and cleared the claim flag on failure. | Retain claim and fault on release failure; retry stop. Actual stop/reset regression. |
+| High | Stop could release interface while a previous or cleanup EP0 transfer was still outstanding. | Check control ownership before and after cleanup; retain interface and report timeout. Actual stop/reset regression. |
+| High | Reset only checked outstanding bulk URBs, allowing IDLE while interface or EP0 was still owned. | Refuse reset when interface claimed, control transfer outstanding, EP0 window busy, start in flight, or detach pending. Actual reset regression. |
+| High | Uninstall could begin while startup was in flight, while startup temporarily drops API lock. | Reject uninstall while start-inflight is set under API admission lock. Actual uninstall regression. |
+| Medium | Natural drain could report success on a detached device after transfers retired. | Reject detach at entry and after drain, exit wait early on detach. Actual drain regression. |
+| Medium | Stop/reset header described only the bulk timeout case and obsolete shared cancellation order. | Clarified contract and retry requirement. |
+
+## Previously implemented protections rechecked
+
+- Natural retune drain avoids ordinary halt/flush/clear; no EP0 after a
+  drain timeout; outstanding transfer ownership stays visible.
+- Atomic URB count reservations precede submit; failed submits roll back;
+  retirement occurs after final semaphore access; successful resubmit retains
+  its ownership. Deterministic ownership harness checks early and partial
+  completion errors but not every cross-core interleaving.
+- Error callbacks do not resubmit failed transfers, including unexpected
+  cancellation. Recovery flush/retirement/clear order and return checks are
+  covered by mocked USB. No claim of successful RF reacquisition.
+- Acquisition epochs identify configured center, not physically calibrated
+  RF; settling guard remains an exclusion policy, not RF proof.
+
+## Remaining risk register
+
+1. Stock DWC HCD failure cause remains a hypothesis; stop/free fallback and
+   unplug cleanup can still issue forced endpoint cancellation. The review
+   does not prove teardown is immune to the controller defect. Test stop,
+   failed start, disconnect and unplug separately from healthy retunes.
+2. Actual transfer error recovery deliberately faults when flush/clear
+   rejects the operation; a submit rejection need not mean the pipe is
+   halted. Further work should classify those cases without introducing
+   cancellation on a healthy pipe.
+3. The existing close/deferred-close and unplug path deserves a separate
+   audit: interface release and detach ownership are not comprehensively
+   hardened here. Existing volatile state, pending controls, and public API
+   concurrency are not converted into a fully synchronized state machine.
+4. USB_ERROR invalidates the observed settling guard for the affected epoch.
+   This is conservative; recovery without a new acquisition epoch does not
+   restore guard-passed semantics. Characterize scanner handling before
+   altering metadata; never silently relabel samples.
+5. Silent no-IQ stalls with outstanding URBs are not yet reliably detected
+   outside an explicit drain. A bounded, state-aware progress watchdog and
+   structured fault events are candidates, but need idle/low-rate/retune
+   baseline timing and careful ownership design.
+6. Stop timeout does not currently bound all USB calls and EP0 cleanup;
+   SDK calls may block. Public stop timeout contract is not a hard real-time
+   guarantee. No new such guarantee is introduced.
+7. Short natural transfer geometry and decoder reception quality still
+   require hardware validation; 83 ms from the cancellation configuration is
+   not a demonstrated latency for the reliability branch. EP0 GPIO reuse
+   remains separate and off during reliability tests.
+
+## Reproduction
+
+From the driver checkout, MSVC Debug:
+    cmake -S tests/host -B build/host-vs -G "Visual Studio 17 2022"
+    cmake --build build/host-vs --config Debug --parallel 4
+    ctest --test-dir build/host-vs -C Debug --output-on-failure
+
+New actual stop/reset harness extracts the real functions. Mocked checks:
+drain timeout retains live URBs; EP0 outstanding before or during cleanup;
+interface release rejection keeps claim and FAULT; retry succeeds; reset
+refuses active lifecycle ownership. Existing harnesses exercise startup
+cleanup timeout, uninstall during startup, and detach during natural drain.
+Initial host compile exposed a duplicate mock esp_err_to_name definition;
+removed the duplicate and rebuilt. Final 25/25 CTest suites passed.
+Native ESP-IDF 5.5.4 ESP32-P4 benchmark build passed (0x60cf0-byte app,
+62% free in example partition). Logs: build/review-host-tests.log and
+build/retune-554/log/. No new public functions or configuration fields.
+
+Keep hardware validation pinned to the exact revision in use until the
+current run ends; compare the new revision separately. Follow
+RETUNE_USB_RELIABILITY.md for on-device test matrix and serial capture.

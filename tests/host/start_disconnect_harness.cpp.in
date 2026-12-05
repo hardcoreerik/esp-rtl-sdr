@@ -23,6 +23,7 @@ struct esp_rtl_sdr_handle {
     esp_rtl_sdr_handle() { info.present = true; }
 };
 static bool api_locked;
+static esp_err_t cleanup_result=ESP_OK;
 static int lock_calls, fail_lock_call, closed, stopped, replacement_cleanup, started, disconnected, rescans, checks;
 static void expect(bool ok, const char *name) {
     ++checks;
@@ -59,15 +60,16 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, unsigned) {
     ++stopped;
     if (h->dev == reinterpret_cast<void *>(2)) ++replacement_cleanup;
     h->streaming = false;
-    return ESP_OK;
+    return cleanup_result;
 }
 // ACTUAL_DISCONNECT
 static void bind_replacement(esp_rtl_sdr_handle *h) {
     h->dev = reinterpret_cast<void *>(2);
     h->info.present = true; h->profile = RtlProfileId::Supported; h->open_addr = 2;
 }
-enum class Scenario { Success, AttachedUsbFailure, DisconnectInit, DisconnectCommit, EarlyBulkError };
+enum class Scenario { Success, AttachedUsbFailure, DisconnectInit, DisconnectCommit, EarlyBulkError, InitTimeout };
 static esp_err_t platform_init(esp_rtl_sdr_handle *h, Scenario scenario) {
+    if (scenario == Scenario::InitTimeout) return ESP_RTL_SDR_ERR_TIMEOUT;
     if (scenario == Scenario::AttachedUsbFailure) return ESP_RTL_SDR_ERR_USB;
     if (scenario == Scenario::DisconnectInit || scenario == Scenario::DisconnectCommit) {
         h->device_gone = true;
@@ -97,6 +99,7 @@ static void callback(esp_rtl_sdr_event_t event, const void *, void *) {
 }
 static void reset() {
     api_locked = false;
+    cleanup_result=ESP_OK;
     lock_calls = fail_lock_call = closed = stopped = replacement_cleanup = started = disconnected = rescans = 0;
 }
 static void interrupted(Scenario scenario) {
@@ -127,6 +130,10 @@ int main() {
         esp_rtl_sdr_handle early; early.cfg.event_cb = callback;
         expect(actual_start_phases(&early, Scenario::EarlyBulkError) == ESP_RTL_SDR_ERR_USB, "early bulk completion error rejects start");
         expect(started == 0 && stopped == 1 && !early.streaming && !early.start_inflight, "early error cannot emit successful start");
+        reset();
+        esp_rtl_sdr_handle retained; cleanup_result=ESP_RTL_SDR_ERR_TIMEOUT;
+        expect(actual_start_phases(&retained, Scenario::InitTimeout) == ESP_RTL_SDR_ERR_TIMEOUT, "cleanup timeout returned");
+        expect(retained.state == ESP_RTL_SDR_STATE_FAULT && !retained.start_inflight, "failed cleanup must retain FAULT");
         reset();
         esp_rtl_sdr_handle gone; gone.device_gone = true;
         expect(actual_start_phases(&gone, Scenario::Success) == ESP_RTL_SDR_ERR_NO_DEVICE, "reject start during teardown");

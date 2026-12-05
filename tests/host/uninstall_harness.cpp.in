@@ -38,7 +38,7 @@ struct esp_rtl_sdr_handle {
     TaskHandle_t callback_task = nullptr, client_task = nullptr, delivery_task = nullptr;
     unsigned worker_task_count = 2, live_urbs = 0;
     std::atomic<unsigned> workers_exited{0};
-    std::atomic<bool> ctrl_inflight{false};
+    std::atomic<bool> ctrl_inflight{false}, start_inflight{false};
     void *client = reinterpret_cast<void *>(2), *ctrl_xfer = nullptr, *probe_q = nullptr;
     void *ctrl_sem = nullptr, *ctrl_mutex = nullptr, *bulk_done_sem = nullptr;
     void *deferred_close[2]{};
@@ -91,6 +91,9 @@ static esp_rtl_sdr_handle *reset() {
 int main() {
     auto *h = reset();
     CHECK(esp_rtl_sdr_uninstall(h) == ESP_OK && destroyed == 1 && deregistered == 1 && released == 1);
+    h = reset(); h->start_inflight=true;
+    CHECK(esp_rtl_sdr_uninstall(h) == ESP_RTL_SDR_ERR_BUSY && !h->destroying && !destroyed);
+    h->start_inflight=false; CHECK(esp_rtl_sdr_uninstall(h) == ESP_OK);
     h = reset(); stop_result = ESP_ERR_TIMEOUT; h->live_urbs = 2;
     CHECK(esp_rtl_sdr_uninstall(h) == ESP_ERR_TIMEOUT);
     CHECK(h->live_urbs == 2 && h->tasks_run && h->destroying && !h->uninstall_active);

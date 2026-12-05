@@ -23,7 +23,7 @@ start_fn = function("esp_err_t esp_rtl_sdr_start(")
 admission = start_fn[start_fn.index("    HandleLock lk(handle);"):start_fn.index("    esp_err_t ret = ESP_OK;")]
 commit_start = start_fn.index("        esp_rtl_sdr_event_cb_t cb = nullptr;", start_fn.index("        handle->streaming = true;"))
 commit = start_fn[commit_start:start_fn.index("    } while (0);", commit_start)]
-failure = start_fn[start_fn.index("    (void)stop_stream_internal(handle, 1000);"):start_fn.rfind("\n}")]
+failure = start_fn[start_fn.index("    const esp_err_t cleanup_result = stop_stream_internal(handle, 1000);"):start_fn.rfind("\n}")]
 for marker, code in [
     ("// ACTUAL_START_SCOPE", scope),
     ("// ACTUAL_DISCONNECT", disconnect),

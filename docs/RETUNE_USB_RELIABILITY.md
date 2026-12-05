@@ -94,3 +94,7 @@ MSVC Debug: 23/23 CTest suites passed, including actual natural drain, stop canc
 ## Follow-up: callback ownership and startup fences
 
 The previously missing ownership harness is now implemented. It extracts the actual completion-error classifier, resubmit/retire helpers and bulk resume function and tests them with deterministic callback and submit mocks. Cases include expected and unexpected cancellation, failed callbacks, partial pool submission, early failure during first or final submission, and healthy resubmission. Recovery/queued EP0 work is gated during startup; the lifecycle harness rejects an early bulk failure without emitting STREAM_STARTED. Resume detects an early final-submit callback failure before reporting success. MSVC Debug: 24/24 CTest suites passed. Native ESP-IDF 5.5.4 ESP32-P4 build passed (395808-byte app). Logs: build/ownership-host-tests.log and build/retune-554/log/. This is software evidence only; no hardware access or changes to the scanner test. No new public API.
+
+## Lifecycle review
+
+See [RETUNE_RELIABILITY_REVIEW.md](RETUNE_RELIABILITY_REVIEW.md) for the follow-up review, lifecycle corrections, 25-suite regression results and remaining hardware-dependent risks.

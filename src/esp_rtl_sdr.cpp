@@ -2649,6 +2649,24 @@ static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
     return ESP_OK;
 }
 
+// Caller owns the EP0 window and has retired all submitted bulk transfers.
+static esp_err_t acquisition_recovery_epoch(esp_rtl_sdr_handle *h)
+{
+    if (!h->acquisition) return ESP_OK; // preserve legacy untagged path
+    if (h->device_gone || !h->streaming || h->live_urbs != 0)
+        return ESP_RTL_SDR_ERR_USB;
+    auto *a = h->acquisition;
+    portENTER_CRITICAL(&a->mux);
+    const bool certain = a->configuration_certain;
+    portEXIT_CRITICAL(&a->mux);
+    if (!certain) return ESP_RTL_SDR_ERR_FAULT;
+    const esp_err_t reset = run_acquisition_fifo_reset(h);
+    if (reset != ESP_OK) return reset;
+    if (h->device_gone || !h->streaming) return ESP_RTL_SDR_ERR_NO_DEVICE;
+    return acquisition_epoch(h, ESP_RTL_SDR_ACQ_RECOVERY | ESP_RTL_SDR_ACQ_USB_ERROR)
+        ? ESP_OK : ESP_RTL_SDR_ERR_FAULT;
+}
+
 /** Actual transfer-error recovery only. A halted pipe can be flushed without
  * requesting another halt. Wait for all canceled callbacks before clear.
  * Recovery shares the same admission flag as retunes/stop. */
@@ -2657,8 +2675,12 @@ static constexpr uint32_t kEpRecoverAttempts = 8;
 static void bulk_recover_stall(esp_rtl_sdr_handle *h)
 {
     if (!h || !h->bulk || !h->streaming || h->device_gone || !h->ep_stall_recover ||
-        h->start_inflight.load(std::memory_order_acquire)) return;
+        h->start_inflight.load(std::memory_order_acquire) || h->stop_inflight.load(std::memory_order_acquire)) return;
     if (h->ep0_sideband_busy.exchange(true)) return;
+    if (!h->streaming || h->device_gone || h->start_inflight.load(std::memory_order_acquire) || h->stop_inflight.load(std::memory_order_acquire) || !h->ep_stall_recover) {
+        h->ep0_sideband_busy = false;
+        return;
+    }
     h->pause_resubmit = true;
     acquisition_interrupt(h, ESP_RTL_SDR_ACQ_USB_ERROR);
     if (h->ep_recoveries - h->ep_recoveries_at_data >= kEpRecoverAttempts) {
@@ -2679,10 +2701,17 @@ static void bulk_recover_stall(esp_rtl_sdr_handle *h)
                 RTL_LOGE(h, "bulk recovery clear failed: %d", (int)clear);
                 bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint clear rejected");
             } else {
-                h->ep_stall_recover = false;
-                if (bulk_resume(h) == ESP_OK)
-                    RTL_LOGW(h, "bulk EP recovered (attempt %u, live_urbs=%u)",
-                             (unsigned)h->ep_recoveries, static_cast<unsigned>(h->live_urbs));
+                const esp_err_t fenced = acquisition_recovery_epoch(h);
+                if (fenced != ESP_OK) {
+                    bulk_stream_fault(h, fenced, "recovery acquisition boundary failed");
+                } else if (h->device_gone || !h->streaming) {
+                    bulk_stream_fault(h, ESP_RTL_SDR_ERR_NO_DEVICE, "device detached before recovery resume");
+                } else {
+                    h->ep_stall_recover = false;
+                    if (bulk_resume(h) == ESP_OK)
+                        RTL_LOGW(h, "bulk EP recovered (attempt %u, live_urbs=%u)",
+                                 (unsigned)h->ep_recoveries, static_cast<unsigned>(h->live_urbs));
+                }
             }
         }
     }

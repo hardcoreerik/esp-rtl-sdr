@@ -1,23 +1,36 @@
-#include "esp_rtl_sdr_acquisition.h"
+#include "rtl_acquisition.hpp"
 #include <cstdio>
 #include <atomic>
 #define RTL_LOGE(...) ((void)0)
 #define RTL_LOGW(...) ((void)0)
 struct Gate { bool held=false; bool exchange(bool b){bool old=held;held=b;return old;} void operator=(bool b){held=b;} };
+struct Acquisition { bool configuration_certain=true; int mux=0; rtl_acq::Timeline timeline; };
 struct esp_rtl_sdr_handle {
+    Acquisition *acquisition=nullptr;
     void *bulk=reinterpret_cast<void*>(1), *dev=reinterpret_cast<void*>(2);
     bool ep_stall_recover=true, streaming=true, pause_resubmit=false,device_gone=false;
     Gate ep0_sideband_busy;
-    struct StartFlag { bool active=false; bool load(std::memory_order) const { return active; } } start_inflight;
+    struct StartFlag { bool active=false; bool load(std::memory_order) const { return active; } } start_inflight,stop_inflight;
     uint32_t ep_recoveries=0,ep_recoveries_at_data=0,live_urbs=2;
     esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
     esp_err_t last_error=ESP_OK;
 };
 static bool drained;
-static int resumed,flushes,clears;
-static esp_err_t flush_result,clear_result;
+static int resumed,flushes,clears,resets,epochs;
+static bool detach_on_reset,epoch_fail;
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) ((void)0)
+static esp_err_t flush_result,clear_result,reset_result;
 static constexpr uint32_t kEpRecoverAttempts=8;
-static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){}
+static void acquisition_interrupt(esp_rtl_sdr_handle*h,uint32_t reason){if(h->acquisition)h->acquisition->timeline.interrupt(reason);}
+static esp_err_t run_acquisition_fifo_reset(esp_rtl_sdr_handle*h){
+    ++resets; if(h->live_urbs || clears!=1 || resumed || !h->ep0_sideband_busy.held) return ESP_ERR_INVALID_STATE;
+    if(detach_on_reset)h->device_gone=true;
+    return reset_result;
+}
+static bool acquisition_epoch(esp_rtl_sdr_handle*h,uint32_t reason){
+    ++epochs;return !epoch_fail && h->acquisition->timeline.begin(1,453000000,240000,240000,0,reason,10000);
+}
 static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*){h->streaming=false;h->pause_resubmit=true;h->state=ESP_RTL_SDR_STATE_FAULT;h->last_error=err;}
 static bool wait_bulk_idle(esp_rtl_sdr_handle*h,unsigned){if(drained)h->live_urbs=0;return drained;}
 static esp_err_t usb_host_endpoint_flush(void*,int){++flushes;return flush_result;}
@@ -25,7 +38,7 @@ static esp_err_t usb_host_endpoint_clear(void*,int){++clears;return clear_result
 static esp_err_t bulk_resume(esp_rtl_sdr_handle*h){if(h->live_urbs||h->ep_stall_recover)return ESP_ERR_INVALID_STATE;++resumed;h->live_urbs=3;h->pause_resubmit=false;return ESP_OK;}
 // ACTUAL_RECOVERY
 #define CHECK(x) do{if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);return 1;}}while(0)
-static void reset(esp_rtl_sdr_handle&h){h={};drained=true;resumed=flushes=clears=0;flush_result=clear_result=ESP_OK;}
+static void reset(esp_rtl_sdr_handle&h){h={};drained=true;resumed=flushes=clears=resets=epochs=0;detach_on_reset=epoch_fail=false;flush_result=clear_result=reset_result=ESP_OK;}
 int main(){
     esp_rtl_sdr_handle h;reset(h);drained=false;bulk_recover_stall(&h);
     CHECK(!resumed && flushes==1 && !clears && h.live_urbs==2 && !h.streaming && h.last_error==ESP_RTL_SDR_ERR_TIMEOUT && !h.ep0_sideband_busy.held);
@@ -41,5 +54,28 @@ int main(){
     CHECK(!resumed && !flushes && h.streaming && h.ep0_sideband_busy.held);
     reset(h);h.start_inflight.active=true;bulk_recover_stall(&h);
     CHECK(!resumed && !flushes && h.streaming && !h.ep0_sideband_busy.held);
+    reset(h);h.stop_inflight.active=true;bulk_recover_stall(&h);
+    CHECK(!resumed && !flushes);
+    Acquisition a;
+    CHECK(a.timeline.begin(1,453000000,240000,240000,0,ESP_RTL_SDR_ACQ_START,10000));
+    reset(h);h.acquisition=&a;bulk_recover_stall(&h);
+    CHECK(resumed==1 && resets==1 && epochs==1 && a.timeline.epoch()==2);
+    rtl_acq::Cursor cursor;
+    auto first=cursor.deliver(a.timeline.observe(8192,100),4096);
+    CHECK(first.tuning_generation==1 && first.sample_index==0 && first.unknown_gap_count==1 &&
+          (first.flags & ESP_RTL_SDR_ACQ_RECOVERY) && (first.flags & ESP_RTL_SDR_ACQ_UNKNOWN_LOSS) &&
+          (first.flags & ESP_RTL_SDR_ACQ_USB_ERROR) && (first.flags & ESP_RTL_SDR_ACQ_SETTLING));
+    auto next=cursor.deliver(a.timeline.observe(8192,200),4096);
+    CHECK(next.tuning_generation==1 && (next.flags & ESP_RTL_SDR_ACQ_FIRST_GUARD_PASSED) &&
+          !(next.flags & (ESP_RTL_SDR_ACQ_RECOVERY|ESP_RTL_SDR_ACQ_USB_ERROR|ESP_RTL_SDR_ACQ_UNKNOWN_LOSS)));
+    reset(h);h.acquisition=&a;reset_result=ESP_ERR_TIMEOUT;bulk_recover_stall(&h);
+    CHECK(!resumed && resets==1 && !epochs && !h.streaming && h.last_error==ESP_ERR_TIMEOUT);
+    reset(h);h.acquisition=&a;detach_on_reset=true;bulk_recover_stall(&h);
+    CHECK(!resumed && resets==1 && !epochs && h.device_gone && !h.streaming);
+    reset(h);h.acquisition=&a;epoch_fail=true;bulk_recover_stall(&h);
+    CHECK(!resumed && resets==1 && epochs==1 && !h.streaming);
+    reset(h);h.acquisition=&a;a.configuration_certain=false;bulk_recover_stall(&h);
+    CHECK(!resumed && !resets && !epochs && !h.streaming);
+    std::puts("actual endpoint recovery ordering and metadata fencing passed");
     return 0;
 }

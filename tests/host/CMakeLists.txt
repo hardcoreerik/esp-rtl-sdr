@@ -143,7 +143,7 @@ target_include_directories(esp_rtl_sdr_acquisition_c_tests PRIVATE stubs ../../i
 add_test(NAME acquisition_c COMMAND esp_rtl_sdr_acquisition_c_tests)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS recovery_harness.cpp.in)
 add_executable(esp_rtl_sdr_recovery_tests ${CMAKE_CURRENT_BINARY_DIR}/test_actual_recovery.cpp)
-target_include_directories(esp_rtl_sdr_recovery_tests PRIVATE stubs ../../include)
+target_include_directories(esp_rtl_sdr_recovery_tests PRIVATE stubs ../../include ../../private)
 add_test(NAME recovery COMMAND esp_rtl_sdr_recovery_tests)
 add_executable(esp_rtl_sdr_acquisition_benchmark benchmark_acquisition.cpp)
 target_include_directories(esp_rtl_sdr_acquisition_benchmark PRIVATE stubs ../../include ../../private)

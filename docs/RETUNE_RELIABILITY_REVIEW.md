@@ -222,3 +222,24 @@ drain regression tests. Native P4 ESP-IDF 5.5.4 app 0x612e0 (398048 bytes,
 build/p0-stop-host-tests.log, build/p0-stop-idf.log. No physical tests.
 Remaining audit: pending control fields, device publication, metrics races,
 callback reentrancy and complete lifetime contract.
+
+## P0.5 milestone: recovery acquisition fencing
+
+Endpoint recovery no longer resumes an acquisition-enabled stream with its
+guard permanently invalidated. Require retired ownership, known prior
+configuration, successful FIFO reset and a new recovery epoch before
+resume. Failure or detach faults without resubmission. Recheck lifecycle
+and detach admission after taking EP0. Legacy untagged behavior preserved.
+New recovery flag is consumer-first-delivery only, with unknown loss and
+USB error; generation unchanged. Guard is software exclusion, not RF proof.
+
+Host 27/27. Extracted actual recovery and boundary helper test uses the
+real Timeline/Cursor and injected FIFO-reset outcomes: success, reset
+timeout, detach, epoch failure, uncertain configuration and stop fence.
+First build failed because a bulk-ownership fixture included the new
+helper; extraction boundary fixed, full suite passed. Existing FIFO
+fixture tests the actual reset pair and ordering. Native IDF 5.5.4 app
+0x614a0 (398496 bytes, 62% free), +448 bytes versus f6a002d.
+Logs build/p0-recovery-host-build.log, build/p0-recovery-host-tests.log,
+build/p0-recovery-idf.log. No hardware recovery, physical RF boundary or
+reception verification performed; those remain qualification gates.

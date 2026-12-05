@@ -144,7 +144,7 @@ public:
             ? out.sample_index - (changed ? 0 : end_) : 0;
         if (changed) out.flags |= ESP_RTL_SDR_ACQ_EPOCH_START;
         else out.flags &= ~(ESP_RTL_SDR_ACQ_START | ESP_RTL_SDR_ACQ_RETUNE |
-                            ESP_RTL_SDR_ACQ_CONTROL | ESP_RTL_SDR_ACQ_EPOCH_START);
+                            ESP_RTL_SDR_ACQ_CONTROL | ESP_RTL_SDR_ACQ_RECOVERY | ESP_RTL_SDR_ACQ_EPOCH_START);
         if (out.known_lost_samples) out.flags |= ESP_RTL_SDR_ACQ_KNOWN_LOSS;
         else out.flags &= ~loss_causes;
         if (out.unknown_gap_count != (changed ? 0 : unknown_)) out.flags |= ESP_RTL_SDR_ACQ_UNKNOWN_LOSS;

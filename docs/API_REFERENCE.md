@@ -1891,3 +1891,11 @@ esp_err_t err = esp_rtl_sdr_get_progress(handle, &p);
 
 No changes to existing public struct layouts. Rebuild with the new header
 to use the additional API. No serial command is added by this driver API.
+
+### USB recovery metadata
+
+ESP_RTL_SDR_ACQ_RECOVERY marks first consumer delivery of a recovery epoch
+after retirement, endpoint clear and successful FIFO reset. Tuning generation
+is retained, epoch advances, unknown loss is signalled, and the configured
+guard restarts. See SCANNER_ACQUISITION_CONTRACT.md. No public struct size
+change. Failed boundary establishment leaves FAULT, with no resubmission.

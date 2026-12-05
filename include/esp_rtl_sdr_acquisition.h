@@ -24,6 +24,7 @@ extern "C" {
 #define ESP_RTL_SDR_ACQ_GUARD_PASSED   (1u << 15) /**< Entire original block is beyond configured guard; not RF proof. */
 #define ESP_RTL_SDR_ACQ_FIRST_GUARD_PASSED (1u << 16) /**< First such delivery per consumer/epoch. */
 #define ESP_RTL_SDR_ACQ_SETTLING_UNKNOWN (1u << 17) /**< No guard or uncertain configuration/alignment. */
+#define ESP_RTL_SDR_ACQ_RECOVERY       (1u << 18) /**< First delivered block of a successful USB recovery epoch. */
 
 /** Monotonic host timestamps (us), zero = unavailable. Combined bandwidth path
  * includes tuner and frontend in tuner_done_us. Resume denotes intent before

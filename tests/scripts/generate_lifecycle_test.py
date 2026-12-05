@@ -220,7 +220,7 @@ Path(sys.argv[1]).with_name("test_actual_acquisition_io.cpp").write_text(
 
 template = (root / "tests/host/recovery_harness.cpp.in").read_text()
 Path(sys.argv[1]).with_name("test_actual_recovery.cpp").write_text(
-    template.replace("// ACTUAL_RECOVERY", function(source, "static void bulk_recover_stall(")))
+    template.replace("// ACTUAL_RECOVERY", function(source, "static esp_err_t acquisition_recovery_epoch(") + "\n" + function(source, "static void bulk_recover_stall(")))
 
 template = (root / "tests/host/fifo_harness.cpp.in").read_text()
 reset = function(source, "static esp_err_t run_acquisition_fifo_reset(") if "static esp_err_t run_acquisition_fifo_reset(" in source else ""

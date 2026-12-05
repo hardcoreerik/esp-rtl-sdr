@@ -85,3 +85,22 @@ and tuning optimization remain follow-on work.
 ## Validation checkpoint
 
 Windows MSVC Debug host regression: 23/23 passed, including tuning generation, whole-block guard, per-consumer first guard delivery, failure/USB invalidation, and timestamp preservation. API docs check: 120 public symbols covered. ESP-IDF 5.5.4 ESP32-P4 benchmark firmware compiled and linked successfully (393136-byte app binary). Physical RF validation not performed.
+
+## USB endpoint recovery boundary (P0)
+
+After endpoint flush, retirement and clear succeed, metadata-enabled
+streams require successful capture-derived FIFO reset before resubmission.
+The new ESP_RTL_SDR_ACQ_RECOVERY flag identifies the first delivered block
+of that epoch for each consumer. The tuning generation stays unchanged:
+this is a transport discontinuity, not another successful RF tune. The
+epoch changes, sample index restarts, unknown_gap_count is one, and the
+consumer receives UNKNOWN_LOSS and USB_ERROR on its first delivery.
+A configured settling guard is rearmed from zero; guard zero remains
+unknown. Retune timing fields are zero because recovery is not a retune.
+Consumers should reset decoders on epoch change or loss, reject the first
+error-marked block and wait for a whole guard-passed block when required.
+Old queued blocks keep their original epoch. If reset fails, configuration
+was already uncertain, or detach occurs, no new valid stream is asserted;
+the driver faults instead of resubmitting. Legacy untagged recovery does
+not gain an extra FIFO reset. This is a software boundary, not measured RF
+settling or evidence of physical sample continuity.

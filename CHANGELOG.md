@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **P0 recovery metadata:** require FIFO reset and a new discontinuity-marked recovery epoch before tagged acquisition resumes; retain tuning generation and rearm configured guard. Fail closed on uncertain configuration, reset failure or detach. 27 host suites and native build pass.
+
 - **P0 lifecycle admission:** reserve public stop ownership before releasing API lock; defer disconnect/start/reset/select/uninstall and skip forced endpoint commands after observed detach. 27 host suites and native build pass.
 
 - **P0 progress watchdog:** detect steady-state missing URBs, USB completions or IQ without forced cancellation; expose structured transport and delivery progress through esp_rtl_sdr_get_progress. 27 host suites and native build pass; physical validation pending.

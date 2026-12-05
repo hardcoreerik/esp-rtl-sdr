@@ -1,46 +1,59 @@
 #include <cstdint>
 #include <cassert>
 #include <cstdio>
+#include "esp_rtl_sdr_acquisition.h"
 using TickType_t=uint32_t;
 struct esp_rtl_sdr_handle {
-    bool streaming=true, pause_resubmit=false;
+    bool streaming=true, pause_resubmit=false, ep_stall_recover=false;
     uint32_t live_urbs=3;
     void *dev=reinterpret_cast<void*>(1);
+    esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
+    esp_err_t last_error=ESP_OK;
 };
-static TickType_t ticks, natural_done, flush_done;
-static unsigned calls;
-static bool flushed;
+static TickType_t ticks,natural_done,flush_done,error_at;
+static unsigned calls,interrupts;
+static bool flushed,flush_fail;
 static esp_rtl_sdr_handle *active;
-static constexpr int ESP_RTL_SDR_BULK_EP_IN=0x81;
-#define ESP_LOGW(...) ((void)0)
-#define TAG "test"
+#define RTL_LOGW(...) ((void)0)
+#define RTL_LOGE(...) ((void)0)
+#define RTL_LOGD(...) ((void)0)
 #define pdMS_TO_TICKS(x) (x)
-static TickType_t xTaskGetTickCount() {return ticks;}
-static void vTaskDelay(TickType_t ms) {
+static TickType_t xTaskGetTickCount(){return ticks;}
+static void vTaskDelay(TickType_t ms){
     ticks+=ms;
-    if ((!flushed && ticks>=natural_done) || (flushed && ticks>=flush_done))
-        active->live_urbs=0; // callback-owned retirement, never driver-forced
+    if(ticks>=error_at) active->ep_stall_recover=true;
+    if ((!flushed && ticks>=natural_done)||(flushed && ticks>=flush_done)) active->live_urbs=0;
 }
-static void usb_host_endpoint_halt(void*,int) {assert(active->pause_resubmit && calls==0); ++calls;}
-static void usb_host_endpoint_flush(void*,int) {assert(calls==1); ++calls; flushed=true;}
-static void usb_host_endpoint_clear(void*,int) {assert(calls==2); ++calls;}
+static esp_err_t usb_host_endpoint_halt(void*,int){assert(active->pause_resubmit && calls==0);++calls;return ESP_OK;}
+static esp_err_t usb_host_endpoint_flush(void*,int){assert(calls==1);++calls;flushed=true;return flush_fail?ESP_ERR_INVALID_STATE:ESP_OK;}
+static esp_err_t usb_host_endpoint_clear(void*,int){assert(calls==2 && active->live_urbs==0);++calls;return ESP_OK;}
+static void set_error_unlocked(esp_rtl_sdr_handle*h,esp_err_t err){h->last_error=err;}
+static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){++interrupts;}
 // ACTUAL_DRAIN
-static void reset(esp_rtl_sdr_handle &h, unsigned natural, unsigned after_flush) {
-    h={}; active=&h; ticks=0; calls=0; flushed=false; natural_done=natural; flush_done=after_flush;
+static void reset(esp_rtl_sdr_handle&h,unsigned natural,unsigned after_flush){
+    h={}; active=&h;ticks=0;calls=interrupts=0;flushed=flush_fail=false;
+    natural_done=natural;flush_done=after_flush;error_at=10000;
 }
-int main() {
+int main(){
     esp_rtl_sdr_handle h;
     reset(h,40,1000);
     assert(bulk_pause_and_drain(&h) && ticks==40 && calls==0 && h.live_urbs==0);
     reset(h,40,10);
-    assert(bulk_pause_and_drain(&h,5) && ticks==10 && calls==3 && h.live_urbs==0);
+    assert(bulk_pause_and_drain(&h,2) && ticks==40 && calls==0 && h.live_urbs==0);
     reset(h,10000,10000);
-    assert(!bulk_pause_and_drain(&h,5) && calls==3 && h.live_urbs==3 && h.pause_resubmit);
-    reset(h,10000,10000);
-    h.live_urbs=0;
-    assert(bulk_pause_and_drain(&h,5) && calls==0 && ticks==0);
-    reset(h,10000,10000);
-    h.streaming=false;
-    assert(bulk_pause_and_drain(&h,5) && calls==0 && ticks==0 && !h.pause_resubmit);
-    std::puts("retune drain natural/expedited/timeout/idle tests passed (mock USB)");
+    assert(!bulk_pause_and_drain(&h,2) && ticks==800 && calls==0 && h.live_urbs==3 && h.pause_resubmit);
+    assert(!h.streaming && h.state==ESP_RTL_SDR_STATE_FAULT && h.last_error==ESP_RTL_SDR_ERR_TIMEOUT && interrupts==1);
+    reset(h,10000,10000);error_at=7;
+    assert(!bulk_pause_and_drain(&h,2) && ticks==7 && calls==0 && h.streaming && h.ep_stall_recover && !h.pause_resubmit);
+    reset(h,10000,10000);h.live_urbs=0;
+    assert(bulk_pause_and_drain(&h,2) && ticks==0 && calls==0);
+    reset(h,10000,10000);h.streaming=false;
+    assert(!bulk_pause_and_drain(&h,2) && ticks==0 && calls==0);
+    reset(h,10000,10);h.pause_resubmit=true;
+    assert(drain_live_urbs(&h,5,20) && ticks==10 && calls==3);
+    reset(h,10000,10000);h.pause_resubmit=true;
+    assert(!drain_live_urbs(&h,5,20) && ticks==25 && calls==2 && h.live_urbs==3);
+    reset(h,10000,10000);h.pause_resubmit=true;flush_fail=true;
+    assert(!drain_live_urbs(&h,5,20) && calls==2 && h.live_urbs==3);
+    std::puts("natural-only retune, timeout, error deferral and ordered stop cancellation passed");
 }

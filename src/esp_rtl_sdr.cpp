@@ -393,15 +393,15 @@ struct esp_rtl_sdr_handle {
     volatile bool streaming = false;
     /** Live bulk URBs currently submitted (not yet completed without resubmit).
      * Free-pool gate: free_bulk_pool / stop / reset refuse while >0.
-     * Relies on aligned 32-bit loads plus USB callback serialization
-     * (bulk_cb vs stop/reset under handle lock / streaming=false). */
-    volatile uint32_t live_urbs = 0;
+     * Atomic: submitters reserve ownership before handing the URB to USB;
+     * callbacks retire only after their final access to the pool/semaphore. */
+    std::atomic<uint32_t> live_urbs{0};
     /** When true, bulk_cb must not resubmit (stop or retune drain). */
-    volatile bool pause_resubmit = false;
+    std::atomic<bool> pause_resubmit{false};
     /** Set by bulk_cb when a resubmit fails, meaning the bulk IN endpoint has
      * been halted by a transfer error. Cleared by the delivery task once the
      * endpoint is cleared and the URBs are back in flight. */
-    volatile bool ep_stall_recover = false;
+    std::atomic<bool> ep_stall_recover{false};
     volatile uint32_t ep_recoveries = 0;
     /** ep_recoveries value when data last arrived; used to give up if
      * recovery keeps failing rather than looping forever. */
@@ -2261,6 +2261,26 @@ static void acquisition_discard(esp_rtl_sdr_handle *h, uint32_t reason)
 static void pull_ring_push(esp_rtl_sdr_handle *h, const uint8_t *data, size_t bytes,
                            const esp_rtl_sdr_sample_meta_t *metadata = nullptr);
 
+static void retire_bulk_urb(esp_rtl_sdr_handle *h)
+{
+    // Publish retirement only after the callback's last use of the semaphore.
+    xSemaphoreGive(h->bulk_done_sem);
+    h->live_urbs.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+static void bulk_resubmit_or_retire(esp_rtl_sdr_handle *h, usb_transfer_t *xfer)
+{
+    if (h->streaming && !h->pause_resubmit && !h->device_gone && !h->ep_stall_recover &&
+        xfer->status == USB_TRANSFER_STATUS_COMPLETED) {
+        const esp_err_t err = usb_host_transfer_submit(xfer);
+        if (err == ESP_OK) return; // same ownership, no count change
+        RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery", esp_err_to_name(err));
+        acquisition_interrupt(h, ESP_RTL_SDR_ACQ_USB_ERROR);
+        h->ep_stall_recover = true;
+    }
+    retire_bulk_urb(h);
+}
+
 static void bulk_cb(usb_transfer_t *xfer)
 {
     auto *h = static_cast<esp_rtl_sdr_handle *>(xfer->context);
@@ -2293,6 +2313,12 @@ static void bulk_cb(usb_transfer_t *xfer)
             }
         }
     }
+    if (xfer->status != USB_TRANSFER_STATUS_COMPLETED &&
+        h->streaming && !h->device_gone &&
+        (xfer->status != USB_TRANSFER_STATUS_CANCELED || !h->pause_resubmit)) {
+        // A failed transfer is never submitted again from the callback.
+        h->ep_stall_recover = true;
+    }
     h->usb_xfer_count++;
     if (xfer->status == USB_TRANSFER_STATUS_TIMED_OUT) {
         h->usb_timeouts++;
@@ -2303,7 +2329,7 @@ static void bulk_cb(usb_transfer_t *xfer)
     }
 
     if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0 &&
-        h->streaming && !h->pause_resubmit && !h->device_gone) {
+        h->streaming && !h->pause_resubmit && !h->device_gone && !h->ep_stall_recover) {
         /* Read-only delivery: copy straight from the URB into the ring.
          *
          * This used to take an IqSlot, memcpy URB -> slot, populate slot
@@ -2334,21 +2360,7 @@ static void bulk_cb(usb_transfer_t *xfer)
             if (n != static_cast<size_t>(h->bulk_len)) {
                 h->metrics.short_transfers++;
             }
-            if (h->streaming && !h->pause_resubmit && !h->device_gone) {
-                const esp_err_t rs = usb_host_transfer_submit(xfer);
-                if (rs != ESP_OK) {
-                    RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery",
-                             esp_err_to_name(rs));
-                    h->ep_stall_recover = true;
-                    if (h->live_urbs > 0) {
-                        h->live_urbs--;
-                    }
-                    xSemaphoreGive(h->bulk_done_sem);
-                }
-            } else if (h->live_urbs > 0) {
-                h->live_urbs--;
-                xSemaphoreGive(h->bulk_done_sem);
-            }
+            bulk_resubmit_or_retire(h, xfer);
             return;
         }
         IqSlot *slot = nullptr;
@@ -2399,21 +2411,7 @@ static void bulk_cb(usb_transfer_t *xfer)
                 h->metrics.bytes_total += slot->bytes;
                 h->metrics.blocks_total++;
                 (void)xQueueSend(h->free_q, &slot, 0);
-                if (h->streaming && !h->pause_resubmit && !h->device_gone) {
-                    esp_err_t rs = usb_host_transfer_submit(xfer);
-                    if (rs != ESP_OK) {
-                        RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery",
-                                 esp_err_to_name(rs));
-                        h->ep_stall_recover = true;
-                        if (h->live_urbs > 0) {
-                            h->live_urbs--;
-                        }
-                        xSemaphoreGive(h->bulk_done_sem);
-                    }
-                } else if (h->live_urbs > 0) {
-                    h->live_urbs--;
-                    xSemaphoreGive(h->bulk_done_sem);
-                }
+                bulk_resubmit_or_retire(h, xfer);
                 return;
             }
             if (h->filled_q != nullptr) {
@@ -2468,158 +2466,146 @@ static void bulk_cb(usb_transfer_t *xfer)
         RTL_LOGW(h, "bulk status=%d bytes=%d", xfer->status, xfer->actual_num_bytes);
     }
 
-    /* Resubmit only while streaming and not draining for stop/retune. */
-    if (h->streaming && !h->pause_resubmit && !h->device_gone) {
-        esp_err_t ret = usb_host_transfer_submit(xfer);
-        if (ret != ESP_OK) {
-            /* A bulk transfer error halts the endpoint, and every later
-             * submit on that pipe then fails. Killing the stream here made a
-             * single error permanent: all bulk_num URBs share h->streaming,
-             * so one failed resubmit retired every one of them and the device
-             * went silent while still reporting STATE_STREAMING.
-             *
-             * That is rare with one dongle and common with two, because they
-             * share a bus. It is what stalled the second receiver at a fixed
-             * byte count with usb_errors=1 and drops=0.
-             *
-             * Ask the delivery task to clear the endpoint and resubmit
-             * instead. usb_host_endpoint_clear() must not be called from this
-             * callback - it runs on the USB client task. */
-            RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery",
-                     esp_err_to_name(ret));
-            h->ep_stall_recover = true;
-            if (h->live_urbs > 0) {
-                h->live_urbs--;
-            }
-            xSemaphoreGive(h->bulk_done_sem);
-        }
-        /* still in flight after successful resubmit */
-    } else {
-        if (h->live_urbs > 0) {
-            h->live_urbs--;
-        }
-        xSemaphoreGive(h->bulk_done_sem);
-    }
+    bulk_resubmit_or_retire(h, xfer);
 }
 
-/**
- * Poll live_urbs after pause_resubmit / streaming=false is set.
- * If still live after poll_ms, halt/flush/clear the bulk IN endpoint and poll
- * again for flush_poll_ms. Does not force the counter and does not free the pool.
- * @return true if live_urbs == 0 when finished.
- */
-static bool drain_live_urbs(esp_rtl_sdr_handle *h, uint32_t poll_ms, uint32_t flush_poll_ms)
+// Wait for callback-owned retirement. No endpoint commands here.
+static bool wait_bulk_idle(esp_rtl_sdr_handle *h, uint32_t ms, bool stop_on_error = false)
 {
-    if (h == nullptr) {
-        return true;
-    }
-    if (poll_ms > 0 && h->live_urbs > 0) {
-        const TickType_t start = xTaskGetTickCount();
-        const TickType_t wait = pdMS_TO_TICKS(poll_ms);
-        while (h->live_urbs > 0 && (xTaskGetTickCount() - start) < wait) {
-            vTaskDelay(pdMS_TO_TICKS(2));
-        }
-    }
-    if (h->live_urbs > 0 && h->dev != nullptr) {
-        usb_host_endpoint_halt(h->dev, ESP_RTL_SDR_BULK_EP_IN);
-        usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
-        usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
-        if (flush_poll_ms > 0) {
-            const TickType_t start2 = xTaskGetTickCount();
-            const TickType_t wait2 = pdMS_TO_TICKS(flush_poll_ms);
-            while (h->live_urbs > 0 && (xTaskGetTickCount() - start2) < wait2) {
-                vTaskDelay(pdMS_TO_TICKS(2));
-            }
-        }
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t ticks = pdMS_TO_TICKS(ms);
+    const TickType_t wait = ms && !ticks ? 1 : ticks;
+    while (h->live_urbs != 0 && (!stop_on_error || (!h->ep_stall_recover && h->streaming)) &&
+           xTaskGetTickCount() - start < wait) {
+        vTaskDelay(1);
     }
     return h->live_urbs == 0;
 }
 
-/** Pause bulk IN and drain live URBs so EP0 is safe (retune / gain / bias). */
+// Stop/free only: preserve ownership and clear only after callbacks retire.
+// Normal tuning never invokes this forced cancellation path.
+static bool drain_live_urbs(esp_rtl_sdr_handle *h, uint32_t poll_ms, uint32_t flush_poll_ms)
+{
+    if (!h || wait_bulk_idle(h, poll_ms)) return true;
+    if (!h->dev) return false;
+    const esp_err_t halt = usb_host_endpoint_halt(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+    const esp_err_t flush = usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+    if (flush != ESP_OK) {
+        RTL_LOGW(h, "bulk stop cancellation failed halt=%d flush=%d", (int)halt, (int)flush);
+        return false;
+    }
+    if (!wait_bulk_idle(h, flush_poll_ms)) return false;
+    const esp_err_t clear = usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+    if (clear != ESP_OK) RTL_LOGW(h, "bulk stop endpoint clear failed: %d", (int)clear);
+    // Ownership is retired even if endpoint clear fails; stop releases interface.
+    return true;
+}
+
+static void bulk_stream_fault(esp_rtl_sdr_handle *h, esp_err_t err, const char *why)
+{
+    h->pause_resubmit = true;
+    h->streaming = false;
+    h->state = ESP_RTL_SDR_STATE_FAULT;
+    set_error_unlocked(h, err);
+    acquisition_interrupt(h, ESP_RTL_SDR_ACQ_USB_ERROR);
+    RTL_LOGE(h, "bulk stream fault: %s error=%d live_urbs=%u", why, (int)err,
+             static_cast<unsigned>(h->live_urbs));
+}
+
+/** Normal retunes/sideband controls must not cancel a healthy bulk pipe.
+ * Short grace is a diagnostic threshold, not permission to halt it.
+ * The original 800ms hard natural wait bounds the operation. */
 static bool bulk_pause_and_drain(esp_rtl_sdr_handle *h, uint32_t natural_ms = 800)
 {
-    if (h == nullptr || !h->streaming) {
-        return true;
-    }
+    if (!h || !h->streaming) return false;
     h->pause_resubmit = true;
-    const bool drained = drain_live_urbs(h, natural_ms, 300);
-    if (!drained) {
-        ESP_LOGW(TAG, "bulk pause timeout live_urbs=%u; defer EP0/resume",
-                 static_cast<unsigned>(h->live_urbs));
+    const uint32_t grace = natural_ms && natural_ms < 800 ? natural_ms : 800;
+    bool drained = wait_bulk_idle(h, grace, true);
+    if (!drained && !h->ep_stall_recover && h->streaming && grace < 800) {
+        RTL_LOGD(h, "bulk natural drain exceeded grace=%u; waiting without endpoint halt", (unsigned)grace);
+        drained = wait_bulk_idle(h, 800 - grace, true);
     }
+    if (h->ep_stall_recover && h->streaming) {
+        // Leave queued control request for after actual error recovery.
+        h->pause_resubmit = false;
+        RTL_LOGW(h, "bulk pause deferred: endpoint recovery pending");
+        return false;
+    }
+    if (!h->streaming) return false;
+    if (!drained) bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, "natural drain timeout");
     return drained;
 }
 
-/** Resume multi-URB bulk IN after a paused EP0 window. */
-static void bulk_resume(esp_rtl_sdr_handle *h)
+/** Resume only after all old ownership has retired; reserve before submit. */
+static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
 {
-    if (h == nullptr) {
-        return;
+    if (!h || !h->streaming || !h->bulk || h->device_gone)
+        return ESP_RTL_SDR_ERR_NOT_STREAMING;
+    if (h->live_urbs != 0) {
+        bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume with outstanding URBs");
+        return ESP_RTL_SDR_ERR_USB;
     }
     h->pause_resubmit = false;
-    if (!h->streaming || h->bulk == nullptr) {
-        return;
-    }
-    h->live_urbs = 0;
     for (uint32_t i = 0; i < h->bulk_num; ++i) {
-        if (h->bulk[i] == nullptr) {
-            continue;
+        if (!h->bulk[i] || !h->streaming || h->device_gone || h->ep_stall_recover) {
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume interrupted");
+            return ESP_RTL_SDR_ERR_USB;
         }
-        h->bulk[i]->device_handle = h->dev;
-        h->bulk[i]->bEndpointAddress = ESP_RTL_SDR_BULK_EP_IN;
-        h->bulk[i]->num_bytes = h->bulk_len;
-        h->bulk[i]->callback = bulk_cb;
-        h->bulk[i]->context = h;
-        if (usb_host_transfer_submit(h->bulk[i]) == ESP_OK) {
-            h->live_urbs++;
+        auto *x = h->bulk[i];
+        x->device_handle = h->dev;
+        x->bEndpointAddress = ESP_RTL_SDR_BULK_EP_IN;
+        x->num_bytes = h->bulk_len;
+        x->callback = bulk_cb;
+        x->context = h;
+        h->live_urbs.fetch_add(1, std::memory_order_acq_rel);
+        const esp_err_t err = usb_host_transfer_submit(x);
+        if (err != ESP_OK) {
+            h->live_urbs.fetch_sub(1, std::memory_order_acq_rel);
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume submission failed");
+            RTL_LOGE(h, "bulk resume submit index=%u result=%d", (unsigned)i, (int)err);
+            return ESP_RTL_SDR_ERR_USB;
         }
     }
+    return ESP_OK;
 }
 
-/**
- * Clear a halted bulk IN endpoint and put the URBs back in flight.
- *
- * Must run on a task, never on the USB client task: usb_host_endpoint_clear()
- * is not callable from a transfer callback. The delivery task already does
- * EP0 work for this reason, so it owns this too.
- *
- * Gives up after kEpRecoverAttempts consecutive tries with no data in
- * between, so a genuinely unplugged or wedged device surfaces as a stopped
- * stream rather than looping here forever.
- */
+/** Actual transfer-error recovery only. A halted pipe can be flushed without
+ * requesting another halt. Wait for all canceled callbacks before clear.
+ * Recovery shares the same admission flag as retunes/stop. */
 static constexpr uint32_t kEpRecoverAttempts = 8;
 
 static void bulk_recover_stall(esp_rtl_sdr_handle *h)
 {
-    if (h == nullptr || h->bulk == nullptr) {
-        return;
-    }
-    h->ep_stall_recover = false;
+    if (!h || !h->bulk || !h->streaming || h->device_gone || !h->ep_stall_recover) return;
+    if (h->ep0_sideband_busy.exchange(true)) return;
+    h->pause_resubmit = true;
     acquisition_interrupt(h, ESP_RTL_SDR_ACQ_USB_ERROR);
     if (h->ep_recoveries - h->ep_recoveries_at_data >= kEpRecoverAttempts) {
-        RTL_LOGE(h, "bulk EP recovery failed %u times with no data; stopping",
-                 static_cast<unsigned>(kEpRecoverAttempts));
-        h->streaming = false;
-        h->state = ESP_RTL_SDR_STATE_FAULT;
-        return;
+        bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint recovery limit");
+    } else {
+        ++h->ep_recoveries;
+        const esp_err_t flush = usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+        if (flush != ESP_OK) {
+            RTL_LOGE(h, "bulk recovery flush failed: %d", (int)flush);
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint flush rejected");
+        } else if (!wait_bulk_idle(h, 300)) {
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, "recovery retirement timeout");
+        } else if (h->device_gone || !h->streaming) {
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "device detached during recovery");
+        } else {
+            const esp_err_t clear = usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+            if (clear != ESP_OK) {
+                RTL_LOGE(h, "bulk recovery clear failed: %d", (int)clear);
+                bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint clear rejected");
+            } else {
+                h->ep_stall_recover = false;
+                if (bulk_resume(h) == ESP_OK)
+                    RTL_LOGW(h, "bulk EP recovered (attempt %u, live_urbs=%u)",
+                             (unsigned)h->ep_recoveries, static_cast<unsigned>(h->live_urbs));
+            }
+        }
     }
-    h->ep_recoveries++;
-    h->pause_resubmit = true;
-    if (!drain_live_urbs(h, 100, 100)) {
-        RTL_LOGE(h, "bulk recovery drain timeout; retaining %u live URBs", static_cast<unsigned>(h->live_urbs));
-        h->streaming = false;
-        h->state = ESP_RTL_SDR_STATE_FAULT;
-        return;
-    }
-    if (h->dev != nullptr) {
-        usb_host_endpoint_halt(h->dev, ESP_RTL_SDR_BULK_EP_IN);
-        usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
-        usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
-    }
-    bulk_resume(h);
-    RTL_LOGW(h, "bulk EP recovered (attempt %u, live_urbs=%u)",
-             static_cast<unsigned>(h->ep_recoveries),
-             static_cast<unsigned>(h->live_urbs));
+    h->ep0_sideband_busy = false;
 }
 
 /**
@@ -2650,6 +2636,7 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h)
     if (h->ep0_sideband_busy.exchange(true)) {
         return ESP_OK; /* another apply in flight; pending remains */
     }
+    if (h->ep_stall_recover) { h->ep0_sideband_busy = false; return ESP_RTL_SDR_ERR_USB; }
     h->retune_busy = true;
 
     /* Phase timing for the hot retune.
@@ -2780,7 +2767,10 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h)
     timing.combined_bandwidth=measured_bw;
     timing.resume_requested_us=h->state != ESP_RTL_SDR_STATE_FAULT ? esp_timer_get_time() : 0;
     acquisition_epoch(h, err == ESP_OK ? ESP_RTL_SDR_ACQ_RETUNE : ESP_RTL_SDR_ACQ_CONTROL_FAILED, err == ESP_OK, &timing);
-    if (h->state != ESP_RTL_SDR_STATE_FAULT) bulk_resume(h);
+    if (h->state != ESP_RTL_SDR_STATE_FAULT) {
+        const esp_err_t resumed = bulk_resume(h);
+        if (resumed != ESP_OK && err == ESP_OK) err = resumed;
+    }
     const int64_t t_resumed = esp_timer_get_time();
     RTL_LOGD(h, "retune phases us: drain=%lld tune=%lld frontend=%lld fifo=%lld resume=%lld total=%lld combined_bw=%d result=%d",
              (long long)(t_drained - t_rt0), (long long)(t_tuned - t_drained),
@@ -4981,6 +4971,9 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
         handle->pending_retune_hz = 0;
         handle->retune_busy = false;
         handle->pause_resubmit = false;
+        handle->ep_stall_recover = false;
+        handle->ep_recoveries = 0;
+        handle->ep_recoveries_at_data = 0;
         handle->live_urbs = 0;
         handle->health_emit_blocks = 0;
         handle->last_emitted_health = ESP_RTL_SDR_HEALTH_UNKNOWN;
@@ -4992,13 +4985,15 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
         handle->streaming = true;
 
         for (uint32_t i = 0; i < handle->bulk_num; ++i) {
+            if (handle->ep_stall_recover || handle->device_gone) { ret = ESP_RTL_SDR_ERR_USB; break; }
+            handle->live_urbs.fetch_add(1, std::memory_order_acq_rel);
             ret = usb_host_transfer_submit(handle->bulk[i]);
             if (ret != ESP_OK) {
+                handle->live_urbs.fetch_sub(1, std::memory_order_acq_rel);
                 handle->streaming = false;
                 ret = ESP_RTL_SDR_ERR_USB;
                 break;
             }
-            handle->live_urbs++;
         }
         if (ret != ESP_OK) {
             break;
@@ -6449,6 +6444,7 @@ static esp_err_t apply_pending_sideband_ep0(esp_rtl_sdr_handle *h)
         return ESP_OK;
     }
     if (h->ep0_sideband_busy.exchange(true)) return ESP_OK;
+    if (h->ep_stall_recover) { h->ep0_sideband_busy = false; return ESP_RTL_SDR_ERR_USB; }
 
     const bool do_bias = h->pending_bias;
     const bool bias_en = h->pending_bias_enable;
@@ -6547,7 +6543,10 @@ static esp_err_t apply_pending_sideband_ep0(esp_rtl_sdr_handle *h)
     }
     acquisition_epoch(h, err == ESP_OK ? ESP_RTL_SDR_ACQ_CONTROL : ESP_RTL_SDR_ACQ_CONTROL_FAILED,
                       err == ESP_OK && (!h->acquisition || h->acquisition->configuration_certain));
-    if (h->state != ESP_RTL_SDR_STATE_FAULT) bulk_resume(h);
+    if (h->state != ESP_RTL_SDR_STATE_FAULT) {
+        const esp_err_t resumed = bulk_resume(h);
+        if (resumed != ESP_OK && err == ESP_OK) err = resumed;
+    }
     h->ep0_sideband_busy = false;
 
     /* If newer requests arrived while busy, leave them for next delivery pass. */

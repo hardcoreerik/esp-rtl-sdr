@@ -2,6 +2,8 @@
 
 Baseline: master bf99e99; branch feature/low-latency-acquisition.
 
+> Historical checkpoint. The 2026-12-05 Tab5 HCD assertion reports supersede the accelerated-cancellation experiment; see [retune USB reliability](RETUNE_USB_RELIABILITY.md). This branch no longer cancels healthy bulk transfers during normal retunes.
+
 ## Evidence (2026-12-04 Pacific)
 
 - Windows MSVC 19.44 Debug CMake/CTest: 23/23 passed, including existing lifecycle,

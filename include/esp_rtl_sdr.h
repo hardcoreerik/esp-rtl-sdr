@@ -706,9 +706,9 @@ typedef struct {
     size_t bind_device_index;
     /** Optional exact serial match. Empty = ignore. */
     char bind_serial[32];
-    /** Experimental hot-retune natural-drain grace in ms. 0 = legacy 800 ms; 1..800 = opt-in.
-     * Earlier use of existing halt/flush/clear fallback; no relaxation of live-URB ownership.
-     * No hardware acceptance yet for shortened grace. Sideband/stop unaffected. */
+    /** Hot-retune natural-drain diagnostic threshold in ms. 0 = 800 ms; 1..800 logs an overrun.
+     * Normal retunes never halt/flush a healthy endpoint; hard natural-drain limit is 800 ms.
+     * Shorter thresholds do not authorize cancellation. Stop/recovery have separate policies. */
     uint32_t retune_drain_grace_ms;
 } esp_rtl_sdr_config_t;
 

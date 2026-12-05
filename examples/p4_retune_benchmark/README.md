@@ -44,7 +44,7 @@ No hardware acceptance or performance claims are made by this example.
 
 ### Experimental drain grace and phase tracing
 
-Before RUN, send GRACE 0 (legacy 800 ms) or GRACE 5 (short natural drain before existing halt/flush/clear). The driver still requires all callbacks to retire; a timeout never licenses freeing or resubmitting live URBs. Shortened grace has not been hardware accepted. Sideband controls and stop keep their original policy. Rebuild applications against the updated header. TRACE ON emits EP0 submit-to-callback and callback-to-task-wake timing (host-observed, not USB wire time), plus separate retune drain, tune, frontend, FIFO and resume timings. The combined bandwidth path is reported as combined_bw=1. Trace output perturbs timing, so use it for diagnosis and TRACE OFF for performance comparisons.
+Before RUN, send GRACE 0 (800 ms) or GRACE 5 (diagnostic threshold; exceeding it does not cancel transfers). On the reliability branch, normal retunes and sideband controls use a bounded natural drain with no halt/flush/clear. An unresolved 800 ms drain timeout faults and preserves outstanding ownership. Stop/teardown have separate policies. See ../../docs/RETUNE_USB_RELIABILITY.md. Rebuild applications against the updated header. TRACE ON emits EP0 submit-to-callback and callback-to-task-wake timing (host-observed, not USB wire time), plus separate retune drain, tune, frontend, FIFO and resume timings. The combined bandwidth path is reported as combined_bw=1. Trace output perturbs timing, so use it for diagnosis and TRACE OFF for performance comparisons.
 
 ### Capturing results
 
@@ -53,7 +53,7 @@ Reserve an idle board and reset into BENCH READY. From the repo root with pyseri
     python tests/scripts/capture_retune.py --port COM39 --fa 453000000 --fb 453012500 --bytes 4096 --count 4 --hops 100 --log retune-baseline.log
     python tests/scripts/summarize_retune.py retune-baseline.log
 
-Reset before the next configuration. Repeat with --grace 5 and a different log name only after the natural-drain baseline passes. Start with 10 hops and inspect USB errors and cleanup before long tests. Log files default to the working directory and never overwrite existing logs. The script does not flash, reset intentionally, transmit or acquire the cooperative hardware lock for you.
+Reset before the next configuration. Repeat with smaller USB transfer sizes and a different log name only after the natural-drain baseline passes. Changing --grace alone no longer accelerates cancellation. Start with 10 hops and inspect USB errors and cleanup before long tests. Log files default to the working directory and never overwrite existing logs. The script does not flash, reset intentionally, transmit or acquire the cooperative hardware lock for you.
 
 ### Scanner metadata and settling guard
 

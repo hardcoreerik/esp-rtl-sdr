@@ -1853,3 +1853,11 @@ and capability/cache rules; this change does not move DMA memory into PSRAM.
 ### Experimental scanner acquisition metadata
 
 See [Scanner acquisition contract](SCANNER_ACQUISITION_CONTRACT.md) for esp_rtl_sdr_retune_timing_t, tuning_generation, settling_guard_us and the guard flags. These structures require consumers to rebuild against the same header. Guard-passed is not a physical RF-validity assertion.
+
+### Live sample-rate change (merged scanner dependency)
+
+esp_rtl_sdr_set_sample_rate_live(handle, sample_rate_sps) changes an active stream through the drained retune transaction. See the public header for the full contract.
+
+### Retune drain reliability policy
+
+The retune_drain_grace_ms field is now a diagnostic threshold, not cancellation authorization. Normal retunes, live rate changes and sideband controls wait for natural completion up to 800 ms. See [retune USB reliability](RETUNE_USB_RELIABILITY.md).

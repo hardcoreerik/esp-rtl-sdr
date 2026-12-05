@@ -2195,6 +2195,7 @@ static esp_err_t ensure_acquisition(esp_rtl_sdr_handle *h)
     void *storage = heap_caps_malloc(sizeof(AcquisitionRuntime), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!storage) return ESP_ERR_NO_MEM;
     auto *runtime = new (storage) AcquisitionRuntime();
+    if (!runtime->sidecar.ready()) { runtime->~AcquisitionRuntime(); free(storage); return ESP_ERR_NO_MEM; }
     if (!session_lock()) { runtime->~AcquisitionRuntime(); free(storage); return ESP_ERR_NO_MEM; }
     if (s_usb_session.next_receiver_id == UINT64_MAX) {
         session_unlock(); runtime->~AcquisitionRuntime(); free(storage); return ESP_ERR_INVALID_STATE;
@@ -2202,7 +2203,8 @@ static esp_err_t ensure_acquisition(esp_rtl_sdr_handle *h)
     runtime->receiver_id = ++s_usb_session.next_receiver_id;
     session_unlock();
     h->acquisition = runtime;
-    RTL_LOGI(h, "acquisition metadata reserved %u internal bytes, descriptors=64", static_cast<unsigned>(sizeof(*runtime)));
+    RTL_LOGI(h, "acquisition metadata reserved %u internal bytes, plus 64 queue descriptors on the heap",
+             static_cast<unsigned>(sizeof(*runtime)));
     return ESP_OK;
 }
 

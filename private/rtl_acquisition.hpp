@@ -4,6 +4,8 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <new>
 
 namespace rtl_acq {
 constexpr uint32_t loss_causes = ESP_RTL_SDR_ACQ_QUEUE_STARVE | ESP_RTL_SDR_ACQ_PULL_OVERRUN | ESP_RTL_SDR_ACQ_META_OVERRUN;
@@ -155,13 +157,16 @@ public:
 
 template<size_t N> class Sidecar {
     static_assert(N && (N & (N-1)) == 0, "power-of-two descriptor capacity required");
-    struct Span { esp_rtl_sdr_sample_meta_t meta{}; size_t bytes = 0; } spans_[N];
+    struct Span { esp_rtl_sdr_sample_meta_t meta{}; size_t bytes = 0; };
+    // On the heap, apart from the indices: a large allocation can go to external RAM while the owner stays internal.
+    std::unique_ptr<Span[]> spans_{new (std::nothrow) Span[N]};
     std::atomic<uint32_t> write_{0}, read_{0};
     size_t offset_ = 0; // consumer-owned
 public:
+    bool ready() const { return spans_ != nullptr; }
     bool push(const esp_rtl_sdr_sample_meta_t &meta, size_t bytes) {
         const auto w = write_.load(std::memory_order_relaxed);
-        if (uint32_t(w - read_.load(std::memory_order_acquire)) >= N || !bytes || (bytes & 1)) return false;
+        if (!spans_ || uint32_t(w - read_.load(std::memory_order_acquire)) >= N || !bytes || (bytes & 1)) return false;
         spans_[w % N] = {meta, bytes};
         write_.store(w+1, std::memory_order_release);
         return true;

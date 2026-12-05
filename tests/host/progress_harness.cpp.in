@@ -16,7 +16,7 @@ static unsigned faults;
 static bool lock_ok=true;
 static uint32_t now_ms(){return clock_ms;}
 struct HandleLock {HandleLock(esp_rtl_sdr_handle*,unsigned){} bool ok(){return lock_ok;}};
-static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*){
+static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*,esp_rtl_sdr_transport_fault_t why){h->progress.note_fault(why,err);
     ++faults;h->streaming=false;h->pause_resubmit=true;h->state=ESP_RTL_SDR_STATE_FAULT;h->last_error=err;
 }
 static void cb(esp_rtl_sdr_event_t,const void*,void*){}

@@ -1899,3 +1899,27 @@ after retirement, endpoint clear and successful FIFO reset. Tuning generation
 is retained, epoch advances, unknown loss is signalled, and the configured
 guard restarts. See SCANNER_ACQUISITION_CONTRACT.md. No public struct size
 change. Failed boundary establishment leaves FAULT, with no resubmission.
+
+### Transport fault and counter details
+
+esp_rtl_sdr_transport_fault_t classifies faults produced by bulk_stream_fault:
+watchdog, natural drain deadline, resume ownership/interruption/submission/
+completion, recovery limit/flush/retirement/detach/clear/boundary.
+transport_error is its associated esp_err_t. Both latch until next stream
+start; NONE does not exclude nontransport startup/stop/control faults.
+Successful USB completion count includes empty successful completions;
+iq_count requires at least one full pair of observed bytes. Failed
+completion count excludes cancellations; timeouts are a subset of failures.
+Cancellations include intentional stop/drain cancellations. Failed submit
+counts rejected initial/resume/resubmit submissions. Retirement counts
+callbacks relinquishing an owned URB without resubmission (not failed-submit
+reservation rollback). Recovery attempts count entered flush sequences,
+resume count means the pool was accepted, not that valid RF resumed, and
+failure count means an entered sequence failed. Limit refusals have a
+distinct fault code, not an additional attempt. Snapshot fields may be
+sampled at different instants. All counters wrap modulo 2^32.
+
+Recompile consumers of the unreleased progress struct at this revision:
+struct_size must match exactly. Existing pre-progress public types remain
+unchanged. The byte-associated metadata API remains the authority for
+epoch, tuning generation, and per-consumer loss and guard classification.

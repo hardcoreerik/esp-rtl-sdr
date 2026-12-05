@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **P0 transport outcomes:** structured completion, submission, retirement and recovery counters plus latched bulk fault classification. Atomic recovery counters. Rebuild against the extended progress header; 27 host suites and native build pass.
+
 - **P0 recovery metadata:** require FIFO reset and a new discontinuity-marked recovery epoch before tagged acquisition resumes; retain tuning generation and rearm configured guard. Fail closed on uncertain configuration, reset failure or detach. 27 host suites and native build pass.
 
 - **P0 lifecycle admission:** reserve public stop ownership before releasing API lock; defer disconnect/start/reset/select/uninstall and skip forced endpoint commands after observed detach. 27 host suites and native build pass.

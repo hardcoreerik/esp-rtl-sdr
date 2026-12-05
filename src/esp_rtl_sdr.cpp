@@ -383,8 +383,9 @@ struct esp_rtl_sdr_handle {
     /** Device handles whose close was skipped because a control transfer never
      *  finished. ESP-IDF keeps a gone device alive while it is still open, so
      *  dropping the handle would leak the device and can block later hotplug;
-     *  the client task retries these once the control path is idle. Only the
-     *  client task (or install/uninstall with it stopped) touches this list. */
+     *  the client task retries these once the control path is idle. API lock
+     *  serializes probe opens, deferred closes and hub controls; uninstall
+     *  may access them after the client worker has stopped. */
     static constexpr size_t kMaxDeferredClose = 4;
     usb_device_handle_t deferred_close[kMaxDeferredClose]{};
     uint8_t deferred_claim_addr = 0;
@@ -405,10 +406,10 @@ struct esp_rtl_sdr_handle {
      * been halted by a transfer error. Cleared by the delivery task once the
      * endpoint is cleared and the URBs are back in flight. */
     std::atomic<bool> ep_stall_recover{false};
-    volatile uint32_t ep_recoveries = 0;
+    std::atomic<uint32_t> ep_recoveries{0};
     /** ep_recoveries value when data last arrived; used to give up if
      * recovery keeps failing rather than looping forever. */
-    volatile uint32_t ep_recoveries_at_data = 0;
+    std::atomic<uint32_t> ep_recoveries_at_data{0};
     SemaphoreHandle_t bulk_done_sem = nullptr;
 
     IqSlot ring[kRingDepth]{};
@@ -2258,12 +2259,16 @@ static void pull_ring_push(esp_rtl_sdr_handle *h, const uint8_t *data, size_t by
 static void retire_bulk_urb(esp_rtl_sdr_handle *h)
 {
     // Publish retirement only after the callback's last use of the semaphore.
+    ++h->progress.retirement;
     xSemaphoreGive(h->bulk_done_sem);
     h->live_urbs.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 static void bulk_note_completion_error(esp_rtl_sdr_handle *h, usb_transfer_t *xfer)
 {
+    if (xfer->status == USB_TRANSFER_STATUS_COMPLETED) h->progress.successful_completion.mark(now_ms());
+    else if (xfer->status == USB_TRANSFER_STATUS_CANCELED) ++h->progress.canceled_completion;
+    else ++h->progress.failed_completion;
     if (xfer->status != USB_TRANSFER_STATUS_COMPLETED &&
         h->streaming && !h->device_gone &&
         (xfer->status != USB_TRANSFER_STATUS_CANCELED || !h->pause_resubmit)) {
@@ -2278,6 +2283,7 @@ static void bulk_resubmit_or_retire(esp_rtl_sdr_handle *h, usb_transfer_t *xfer)
         xfer->status == USB_TRANSFER_STATUS_COMPLETED) {
         const esp_err_t err = usb_host_transfer_submit(xfer);
         if (err == ESP_OK) { h->progress.submit.mark(now_ms()); return; } // same ownership
+        ++h->progress.failed_submit;
         RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery", esp_err_to_name(err));
         acquisition_interrupt(h, ESP_RTL_SDR_ACQ_USB_ERROR);
         h->ep_stall_recover = true;
@@ -2324,6 +2330,7 @@ static void bulk_cb(usb_transfer_t *xfer)
     }
     h->usb_xfer_count++;
     if (xfer->status == USB_TRANSFER_STATUS_TIMED_OUT) {
+        ++h->progress.timeout_completion;
         h->usb_timeouts++;
         h->usb_xfer_errors++;
     } else if (xfer->status != USB_TRANSFER_STATUS_COMPLETED &&
@@ -2359,7 +2366,7 @@ static void bulk_cb(usb_transfer_t *xfer)
             h->metrics.bytes_total += n;
             h->metrics.blocks_total++;
             h->last_xfer_timestamp_us = esp_timer_get_time();
-            h->ep_recoveries_at_data = h->ep_recoveries;
+            h->ep_recoveries_at_data = h->ep_recoveries.load(std::memory_order_relaxed);
             if (n != static_cast<size_t>(h->bulk_len)) {
                 h->metrics.short_transfers++;
             }
@@ -2386,7 +2393,7 @@ static void bulk_cb(usb_transfer_t *xfer)
                 h->metrics.short_transfers++;
             }
             h->last_xfer_timestamp_us = slot->host_timestamp_us;
-            h->ep_recoveries_at_data = h->ep_recoveries;
+            h->ep_recoveries_at_data = h->ep_recoveries.load(std::memory_order_relaxed);
 
             /* Read-only delivery: fill the pull ring here and recycle the
              * slot immediately, instead of routing it through filled_q and
@@ -2506,8 +2513,10 @@ static bool drain_live_urbs(esp_rtl_sdr_handle *h, uint32_t poll_ms, uint32_t fl
     return true;
 }
 
-static void bulk_stream_fault(esp_rtl_sdr_handle *h, esp_err_t err, const char *why)
+static void bulk_stream_fault(esp_rtl_sdr_handle *h, esp_err_t err, const char *why,
+                              esp_rtl_sdr_transport_fault_t fault)
 {
+    h->progress.note_fault(fault,err);
     h->pause_resubmit = true;
     h->streaming = false;
     h->state = ESP_RTL_SDR_STATE_FAULT;
@@ -2570,7 +2579,7 @@ static void watchdog_poll(esp_rtl_sdr_handle *h)
         const char *reason = fault == ESP_RTL_SDR_PROGRESS_FAULT_NO_URBS ? "watchdog no URBs" :
             fault == ESP_RTL_SDR_PROGRESS_FAULT_NO_COMPLETION ? "watchdog no USB completion" :
             "watchdog no IQ in completions";
-        bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, reason);
+        bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, reason, ESP_RTL_SDR_TRANSPORT_FAULT_WATCHDOG);
     } else {
         const bool read = esp_rtl_sdr_delivery_mode_uses_read(h->cfg.delivery_mode);
         const bool cb = h->cfg.event_cb && esp_rtl_sdr_delivery_mode_uses_callback_iq(h->cfg.delivery_mode);
@@ -2605,7 +2614,7 @@ static bool bulk_pause_and_drain(esp_rtl_sdr_handle *h, uint32_t natural_ms = 80
         return false;
     }
     if (!h->streaming) return false;
-    if (!drained) bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, "natural drain timeout");
+    if (!drained) bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, "natural drain timeout", ESP_RTL_SDR_TRANSPORT_FAULT_DRAIN_TIMEOUT);
     return drained;
 }
 
@@ -2615,14 +2624,14 @@ static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
     if (!h || !h->streaming || !h->bulk || h->device_gone)
         return ESP_RTL_SDR_ERR_NOT_STREAMING;
     if (h->live_urbs != 0) {
-        bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume with outstanding URBs");
+        bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume with outstanding URBs", ESP_RTL_SDR_TRANSPORT_FAULT_RESUME_OWNERSHIP);
         return ESP_RTL_SDR_ERR_USB;
     }
     h->progress.arm(now_ms());
     h->pause_resubmit = false;
     for (uint32_t i = 0; i < h->bulk_num; ++i) {
         if (!h->bulk[i] || !h->streaming || h->device_gone || h->ep_stall_recover) {
-            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume interrupted");
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume interrupted", ESP_RTL_SDR_TRANSPORT_FAULT_RESUME_INTERRUPTED);
             return ESP_RTL_SDR_ERR_USB;
         }
         auto *x = h->bulk[i];
@@ -2634,8 +2643,9 @@ static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
         h->live_urbs.fetch_add(1, std::memory_order_acq_rel);
         const esp_err_t err = usb_host_transfer_submit(x);
         if (err != ESP_OK) {
+            ++h->progress.failed_submit;
             h->live_urbs.fetch_sub(1, std::memory_order_acq_rel);
-            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume submission failed");
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume submission failed", ESP_RTL_SDR_TRANSPORT_FAULT_SUBMIT);
             RTL_LOGE(h, "bulk resume submit index=%u result=%d", (unsigned)i, (int)err);
             return ESP_RTL_SDR_ERR_USB;
         }
@@ -2643,7 +2653,7 @@ static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
     }
     // A callback can retire the last submitted URB before submit returns.
     if (!h->streaming || h->device_gone || h->ep_stall_recover || h->live_urbs == 0) {
-        bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume completion failed");
+        bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume completion failed", ESP_RTL_SDR_TRANSPORT_FAULT_COMPLETION);
         return ESP_RTL_SDR_ERR_USB;
     }
     return ESP_OK;
@@ -2684,36 +2694,40 @@ static void bulk_recover_stall(esp_rtl_sdr_handle *h)
     h->pause_resubmit = true;
     acquisition_interrupt(h, ESP_RTL_SDR_ACQ_USB_ERROR);
     if (h->ep_recoveries - h->ep_recoveries_at_data >= kEpRecoverAttempts) {
-        bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint recovery limit");
+        bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint recovery limit", ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_LIMIT);
     } else {
         ++h->ep_recoveries;
+        const auto resumed_before = h->progress.recovery_resume.load();
         const esp_err_t flush = usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
         if (flush != ESP_OK) {
             RTL_LOGE(h, "bulk recovery flush failed: %d", (int)flush);
-            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint flush rejected");
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint flush rejected", ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_FLUSH);
         } else if (!wait_bulk_idle(h, 300)) {
-            bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, "recovery retirement timeout");
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, "recovery retirement timeout", ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_RETIREMENT);
         } else if (h->device_gone || !h->streaming) {
-            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "device detached during recovery");
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "device detached during recovery", ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_DETACH);
         } else {
             const esp_err_t clear = usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
             if (clear != ESP_OK) {
                 RTL_LOGE(h, "bulk recovery clear failed: %d", (int)clear);
-                bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint clear rejected");
+                bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "endpoint clear rejected", ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_CLEAR);
             } else {
                 const esp_err_t fenced = acquisition_recovery_epoch(h);
                 if (fenced != ESP_OK) {
-                    bulk_stream_fault(h, fenced, "recovery acquisition boundary failed");
+                    bulk_stream_fault(h, fenced, "recovery acquisition boundary failed", ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_BOUNDARY);
                 } else if (h->device_gone || !h->streaming) {
-                    bulk_stream_fault(h, ESP_RTL_SDR_ERR_NO_DEVICE, "device detached before recovery resume");
+                    bulk_stream_fault(h, ESP_RTL_SDR_ERR_NO_DEVICE, "device detached before recovery resume", ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_DETACH);
                 } else {
                     h->ep_stall_recover = false;
-                    if (bulk_resume(h) == ESP_OK)
+                    if (bulk_resume(h) == ESP_OK) {
+                        ++h->progress.recovery_resume;
                         RTL_LOGW(h, "bulk EP recovered (attempt %u, live_urbs=%u)",
                                  (unsigned)h->ep_recoveries, static_cast<unsigned>(h->live_urbs));
+                    }
                 }
             }
         }
+        if (h->progress.recovery_resume.load() == resumed_before) ++h->progress.recovery_failure;
     }
     h->ep0_sideband_busy = false;
 }
@@ -4488,6 +4502,17 @@ esp_err_t esp_rtl_sdr_get_progress(esp_rtl_sdr_handle_t handle,
     stamp(p.iq,snapshot.iq_count,snapshot.last_iq_ms);
     stamp(p.pull,snapshot.pull_publish_count,snapshot.last_pull_publish_ms);
     stamp(p.callback,snapshot.callback_return_count,snapshot.last_callback_return_ms);
+    stamp(p.successful_completion,snapshot.successful_completion_count,snapshot.last_successful_completion_ms);
+    snapshot.failed_completion_count = p.failed_completion.load();
+    snapshot.canceled_completion_count = p.canceled_completion.load();
+    snapshot.timeout_completion_count = p.timeout_completion.load();
+    snapshot.failed_submit_count = p.failed_submit.load();
+    snapshot.retirement_count = p.retirement.load();
+    snapshot.recovery_attempt_count = handle->ep_recoveries.load();
+    snapshot.recovery_resume_count = p.recovery_resume.load();
+    snapshot.recovery_failure_count = p.recovery_failure.load();
+    snapshot.transport_fault = p.transport_fault.load(std::memory_order_acquire);
+    snapshot.transport_error = p.transport_error.load(std::memory_order_relaxed);
     *out = snapshot;
     return ESP_OK;
 }
@@ -5064,6 +5089,7 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
             handle->live_urbs.fetch_add(1, std::memory_order_acq_rel);
             ret = usb_host_transfer_submit(handle->bulk[i]);
             if (ret != ESP_OK) {
+                ++handle->progress.failed_submit;
                 handle->live_urbs.fetch_sub(1, std::memory_order_acq_rel);
                 handle->streaming = false;
                 ret = ESP_RTL_SDR_ERR_USB;

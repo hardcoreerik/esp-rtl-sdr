@@ -243,3 +243,23 @@ fixture tests the actual reset pair and ordering. Native IDF 5.5.4 app
 Logs build/p0-recovery-host-build.log, build/p0-recovery-host-tests.log,
 build/p0-recovery-idf.log. No hardware recovery, physical RF boundary or
 reception verification performed; those remain qualification gates.
+
+## P0.3 milestone B: structured transport outcomes
+
+Add successful-completion timestamp, completion error/cancel/timeout,
+failed submit, callback retirement, attempted recovery, accepted recovery
+resume and failed recovery counters. Make existing recovery attempt/last
+data counters atomic. Add stable enum and associated esp_err_t for every
+bulk_stream_fault call site. These are per-stream diagnostic snapshots,
+not a transactional accounting invariant at arbitrary concurrent reads.
+Other state/control/lifecycle errors still use existing error APIs.
+The new unreleased progress struct grew; rebuild against exact header.
+
+27/27 host suites: actual bulk ownership fixture verifies submit,
+completion, failure, cancellation and retirement accounting; actual
+recovery fixture verifies recovery success and failure classification.
+Native 5.5.4 app 0x616a0 (399008 bytes, 62% free), +512 versus a5bb127.
+No new heap allocation path; additional atomic storage and callback
+accounting; physical free-memory and CPU effects not measured.
+Logs build/p0-diagnostics-host-build.log, build/p0-diagnostics-host-tests.log,
+build/p0-diagnostics-idf.log.

@@ -25,7 +25,7 @@ static unsigned submissions,signals,interrupts,fail_at,error_at;
 static bool ownership_visible=true;
 static void xSemaphoreGive(void*){++signals;}
 static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){++interrupts;}
-static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*){h->streaming=false;h->pause_resubmit=true;h->state=ESP_RTL_SDR_STATE_FAULT;h->last_error=err;}
+static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*,esp_rtl_sdr_transport_fault_t why){h->progress.note_fault(why,err);h->streaming=false;h->pause_resubmit=true;h->state=ESP_RTL_SDR_STATE_FAULT;h->last_error=err;}
 static void bulk_cb(usb_transfer_t*);
 static esp_err_t usb_host_transfer_submit(usb_transfer_t*x){
     ++submissions;
@@ -40,7 +40,7 @@ static uint32_t now_ms(){return 1;}
 static void bulk_cb(usb_transfer_t*x){auto*h=static_cast<esp_rtl_sdr_handle*>(x->context);bulk_note_completion_error(h,x);bulk_resubmit_or_retire(h,x);}
 #define CHECK(x) do{if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);return 1;}}while(0)
 static void reset(esp_rtl_sdr_handle&h,usb_transfer_t&a,usb_transfer_t&b){
-    h.live_urbs=0;h.streaming=true;h.pause_resubmit=false;h.device_gone=false;h.ep_stall_recover=false;
+    h.progress.reset(0);h.live_urbs=0;h.streaming=true;h.pause_resubmit=false;h.device_gone=false;h.ep_stall_recover=false;
     h.state=ESP_RTL_SDR_STATE_STREAMING;h.last_error=ESP_OK;
     a.status=b.status=USB_TRANSFER_STATUS_COMPLETED;
     submissions=signals=interrupts=fail_at=error_at=0;ownership_visible=true;
@@ -49,16 +49,18 @@ int main(){
     esp_rtl_sdr_handle h;usb_transfer_t a,b;usb_transfer_t*pool[]={&a,&b};h.bulk=pool;h.bulk_num=2;a.context=b.context=&h;
     reset(h,a,b);h.live_urbs=1;bulk_cb(&a);
     CHECK(submissions==1&&h.live_urbs==1&&!signals&&ownership_visible);
+    CHECK(h.progress.successful_completion.count==1 && h.progress.submit.count==1 && h.progress.retirement==0);
     a.status=USB_TRANSFER_STATUS_ERROR;bulk_cb(&a);
+    CHECK(h.progress.failed_completion==1 && h.progress.retirement==1);
     CHECK(submissions==1&&h.live_urbs==0&&signals==1&&h.ep_stall_recover);
     b.status=USB_TRANSFER_STATUS_COMPLETED;h.live_urbs=1;bulk_cb(&b);
     CHECK(submissions==1&&h.live_urbs==0&&signals==2);
     reset(h,a,b);h.live_urbs=1;h.pause_resubmit=true;a.status=USB_TRANSFER_STATUS_CANCELED;bulk_cb(&a);
-    CHECK(!submissions&&!h.live_urbs&&!h.ep_stall_recover);
+    CHECK(!submissions&&!h.live_urbs&&!h.ep_stall_recover && h.progress.canceled_completion==1 && h.progress.retirement==1);
     reset(h,a,b);h.live_urbs=1;a.status=USB_TRANSFER_STATUS_CANCELED;bulk_cb(&a);
     CHECK(!submissions&&!h.live_urbs&&h.ep_stall_recover);
     reset(h,a,b);h.live_urbs=1;fail_at=1;bulk_cb(&a);
-    CHECK(submissions==1&&!h.live_urbs&&h.ep_stall_recover&&interrupts==1);
+    CHECK(submissions==1&&!h.live_urbs&&h.ep_stall_recover&&interrupts==1 && h.progress.failed_submit==1 && h.progress.retirement==1);
     reset(h,a,b);h.live_urbs=1;
     CHECK(bulk_resume(&h)!=ESP_OK&&h.live_urbs==1&&!submissions&&!h.streaming);
     reset(h,a,b);fail_at=2;

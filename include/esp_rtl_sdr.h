@@ -921,6 +921,22 @@ typedef enum {
     ESP_RTL_SDR_PROGRESS_FAULT_NO_IQ,
 } esp_rtl_sdr_progress_fault_t;
 
+typedef enum {
+    ESP_RTL_SDR_TRANSPORT_FAULT_NONE = 0,
+    ESP_RTL_SDR_TRANSPORT_FAULT_WATCHDOG,
+    ESP_RTL_SDR_TRANSPORT_FAULT_DRAIN_TIMEOUT,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RESUME_OWNERSHIP,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RESUME_INTERRUPTED,
+    ESP_RTL_SDR_TRANSPORT_FAULT_SUBMIT,
+    ESP_RTL_SDR_TRANSPORT_FAULT_COMPLETION,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_LIMIT,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_FLUSH,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_RETIREMENT,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_DETACH,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_CLEAR,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_BOUNDARY,
+} esp_rtl_sdr_transport_fault_t;
+
 /** Independently sampled progress counters since stream start. Milliseconds
  * are boot-relative modulo 2^32; count zero means timestamp unavailable.
  * Pull publish means accepted into ring, not application read. Callback
@@ -938,6 +954,12 @@ typedef struct {
     uint32_t pull_publish_count, last_pull_publish_ms;
     uint32_t callback_return_count, last_callback_return_ms;
     bool control_inflight, transition_active;
+    uint32_t successful_completion_count, last_successful_completion_ms;
+    uint32_t failed_completion_count, canceled_completion_count, timeout_completion_count;
+    uint32_t failed_submit_count, retirement_count;
+    uint32_t recovery_attempt_count, recovery_resume_count, recovery_failure_count;
+    esp_rtl_sdr_transport_fault_t transport_fault;
+    esp_err_t transport_error;
 } esp_rtl_sdr_progress_t;
 
 /** Set struct_size=sizeof(*out) before calling. No allocation. */

@@ -178,7 +178,7 @@ endif()
 add_executable(esp_rtl_sdr_retune_drain_tests ${CMAKE_CURRENT_BINARY_DIR}/test_actual_retune_drain.cpp)
 add_test(NAME retune_drain COMMAND esp_rtl_sdr_retune_drain_tests)
 add_test(NAME retune_summary COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/test_summarize_retune.py)
-target_include_directories(esp_rtl_sdr_retune_drain_tests PRIVATE stubs ../../include)
+target_include_directories(esp_rtl_sdr_retune_drain_tests PRIVATE stubs ../../include ../../private)
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS bulk_ownership_harness.cpp.in ../scripts/generate_bulk_ownership_test.py)
 execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate_bulk_ownership_test.py ${CMAKE_CURRENT_BINARY_DIR}/test_actual_bulk_ownership.cpp RESULT_VARIABLE bulk_ownership_result)

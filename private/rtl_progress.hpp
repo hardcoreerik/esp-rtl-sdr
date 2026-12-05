@@ -22,13 +22,24 @@ struct Stamp {
     }
 };
 struct Tracker {
-    Stamp submit,completion,iq,pull,callback;
+    Stamp submit,completion,iq,pull,callback,successful_completion;
+    std::atomic<uint32_t> failed_completion{0},canceled_completion{0},timeout_completion{0},failed_submit{0},retirement{0};
+    std::atomic<uint32_t> recovery_resume{0},recovery_failure{0};
+    std::atomic<esp_rtl_sdr_transport_fault_t> transport_fault{ESP_RTL_SDR_TRANSPORT_FAULT_NONE};
+    std::atomic<esp_err_t> transport_error{ESP_OK};
+    void note_fault(esp_rtl_sdr_transport_fault_t why, esp_err_t error) {
+        transport_error.store(error,std::memory_order_relaxed);
+        transport_fault.store(why,std::memory_order_release);
+    }
     std::atomic<uint32_t> arm_ms{0},budget_ms{0},last_poll_ms{0};
     std::atomic<esp_rtl_sdr_progress_state_t> status{ESP_RTL_SDR_PROGRESS_IDLE};
     std::atomic<esp_rtl_sdr_progress_fault_t> fault{ESP_RTL_SDR_PROGRESS_FAULT_NONE};
     void reset(uint32_t now) {
         submit.reset(now);completion.reset(now);iq.reset(now);pull.reset(now);callback.reset(now);
-        arm_ms=now;budget_ms=0;status=ESP_RTL_SDR_PROGRESS_IDLE;
+        successful_completion.reset(now);
+        failed_completion=0;canceled_completion=0;timeout_completion=0;failed_submit=0;retirement=0;
+        recovery_resume=0;recovery_failure=0;note_fault(ESP_RTL_SDR_TRANSPORT_FAULT_NONE,ESP_OK);
+        arm_ms=now;budget_ms=0;last_poll_ms=now;status=ESP_RTL_SDR_PROGRESS_IDLE;
         fault=ESP_RTL_SDR_PROGRESS_FAULT_NONE;
     }
     void arm(uint32_t now){arm_ms.store(now,std::memory_order_release);}

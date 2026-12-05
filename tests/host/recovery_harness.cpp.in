@@ -1,3 +1,4 @@
+#include "rtl_progress.hpp"
 #include "rtl_acquisition.hpp"
 #include <cstdio>
 #include <atomic>
@@ -7,6 +8,7 @@ struct Gate { bool held=false; bool exchange(bool b){bool old=held;held=b;return
 struct Acquisition { bool configuration_certain=true; int mux=0; rtl_acq::Timeline timeline; };
 struct esp_rtl_sdr_handle {
     Acquisition *acquisition=nullptr;
+    rtl_progress::Tracker progress;
     void *bulk=reinterpret_cast<void*>(1), *dev=reinterpret_cast<void*>(2);
     bool ep_stall_recover=true, streaming=true, pause_resubmit=false,device_gone=false;
     Gate ep0_sideband_busy;
@@ -31,18 +33,20 @@ static esp_err_t run_acquisition_fifo_reset(esp_rtl_sdr_handle*h){
 static bool acquisition_epoch(esp_rtl_sdr_handle*h,uint32_t reason){
     ++epochs;return !epoch_fail && h->acquisition->timeline.begin(1,453000000,240000,240000,0,reason,10000);
 }
-static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*){h->streaming=false;h->pause_resubmit=true;h->state=ESP_RTL_SDR_STATE_FAULT;h->last_error=err;}
+static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*,esp_rtl_sdr_transport_fault_t why){h->progress.note_fault(why,err);h->streaming=false;h->pause_resubmit=true;h->state=ESP_RTL_SDR_STATE_FAULT;h->last_error=err;}
 static bool wait_bulk_idle(esp_rtl_sdr_handle*h,unsigned){if(drained)h->live_urbs=0;return drained;}
 static esp_err_t usb_host_endpoint_flush(void*,int){++flushes;return flush_result;}
 static esp_err_t usb_host_endpoint_clear(void*,int){++clears;return clear_result;}
 static esp_err_t bulk_resume(esp_rtl_sdr_handle*h){if(h->live_urbs||h->ep_stall_recover)return ESP_ERR_INVALID_STATE;++resumed;h->live_urbs=3;h->pause_resubmit=false;return ESP_OK;}
 // ACTUAL_RECOVERY
 #define CHECK(x) do{if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);return 1;}}while(0)
-static void reset(esp_rtl_sdr_handle&h){h={};drained=true;resumed=flushes=clears=resets=epochs=0;detach_on_reset=epoch_fail=false;flush_result=clear_result=reset_result=ESP_OK;}
+static void reset(esp_rtl_sdr_handle&h){h.acquisition=nullptr;h.progress.reset(0);h.ep_stall_recover=true;h.streaming=true;h.pause_resubmit=false;h.device_gone=false;h.ep0_sideband_busy=false;h.start_inflight.active=false;h.stop_inflight.active=false;h.ep_recoveries=h.ep_recoveries_at_data=0;h.live_urbs=2;h.state=ESP_RTL_SDR_STATE_STREAMING;h.last_error=ESP_OK;drained=true;resumed=flushes=clears=resets=epochs=0;detach_on_reset=epoch_fail=false;flush_result=clear_result=reset_result=ESP_OK;}
 int main(){
     esp_rtl_sdr_handle h;reset(h);drained=false;bulk_recover_stall(&h);
     CHECK(!resumed && flushes==1 && !clears && h.live_urbs==2 && !h.streaming && h.last_error==ESP_RTL_SDR_ERR_TIMEOUT && !h.ep0_sideband_busy.held);
+    CHECK(h.progress.recovery_failure==1 && h.progress.transport_fault==ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_RETIREMENT);
     reset(h);bulk_recover_stall(&h);
+    CHECK(h.progress.recovery_resume==1 && h.progress.recovery_failure==0);
     CHECK(resumed==1 && flushes==1 && clears==1 && h.streaming && !h.ep_stall_recover && !h.ep0_sideband_busy.held);
     reset(h);h.ep_recoveries=kEpRecoverAttempts;bulk_recover_stall(&h);
     CHECK(!resumed && !flushes && !h.streaming && h.state==ESP_RTL_SDR_STATE_FAULT);

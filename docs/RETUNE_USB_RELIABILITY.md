@@ -141,3 +141,38 @@ DV_DRIVER_RELIABILITY_HANDOFF.md. Exact checkpoint excerpts and source
 SHA256 values are archived in docs/validation/tab5-retune-2026-12-05.json
 in the driver repository. Next: repeat baseline on 7760112, then smaller
 transfer geometries and conducted reception A/B. No production default change.
+
+## Follow-up hardware smoke: 7760112, 100-retune ladder
+
+The archived OrcSDR image pinned to 77601129b8c28b397b074aa57605091598e13397
+was flashed to COM17 and verified by esptool. App SHA-256:
+261aae2b3bdab8e3a31d686f57566255c6ec2e9ca781cbbbb751b2f90487f9ac.
+Same receive-only geometry/settings as e2a8504, reuse off, no Pluto TX.
+MCP-compatible receive-only serial runner reused the original command helpers
+without importing Pluto/iio; baseline counter 0. At 12:56:43, checkpoint
+12/0; at 12:57:24, checkpoint 106/0. PASS at 12:57:26, script-relative
+poll counter 105, final checkpoint device counter 106. Zero reported gaps,
+loss, ring drops, wrong rate, failed controls, USB errors, known loss and
+gate loss; no armed error log patterns. Internal free 33,855 bytes.
+Normal scan stop and splash-gate restoration confirmed.
+
+| Phase | median ms | p95 ms | max ms |
+|---|---:|---:|---:|
+| queue | 8.270 | 16.399 | 19.409 |
+| drain | 118.971 | 132.961 | 133.969 |
+| tuner | 24.401 | 26.451 | 40.832 |
+| frontend | 6.928 | 6.955 | 7.142 |
+| fifo | 3.274 | 3.293 | 3.370 |
+| resume_to_iq | 34.031 | 34.173 | 34.259 |
+| request_to_iq | 203.608 | 215.129 | 230.172 |
+| request_to_guard | 238.084 | 249.514 | 264.603 |
+
+116 retained timing rows at the 100 checkpoint, not a 10,000-retune soak.
+The median first-IQ result (203.608 ms) is consistent with the e2a8504
+baseline; no performance gain or reception equivalence claimed.
+Evidence: r776-16k4-mcp100.out, r776-16k4-mcp100-checkpoints.jsonl,
+r776-16k4-mcp100-serial.log and flash-7760112-mcp.log in the same evidence
+folder; compact checkpoint archive docs/validation/tab5-retune-7760112-100-2026-12-05.json
+in the driver repository. Next: extended 2,000 and 10,000 targets before
+smaller-geometry tests. Latest lifecycle review commit 708754f remains
+hardware untested.

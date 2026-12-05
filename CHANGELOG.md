@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **7760112 follow-up smoke (2026-12-05):** flashed and passed 100-retune target (106/0 checkpoint, no reported gaps/losses/ring drops/USB errors), 4 x 16 KiB at 240 kS/s. Median 203.608 ms to first IQ, 116 timing rows. Extended soak and reception comparison remain open.
+
 - **Tab5 retune reliability checkpoint (2026-12-05):** driver `e2a8504` completed 10,000 target retunes (10,002 successful device counter, zero failed) with 4 x 16 KiB at 240 kS/s, natural drain, no reported USB errors, gaps, losses, ring drops or device faults. Host capture interrupted at 12:04 and reattached; at-8000 timing window (256 retunes) median 204.083 ms / max 218.161 ms to first IQ. Not a reception-equivalence or newer-revision certification. See [evidence and limitations](docs/RETUNE_USB_RELIABILITY.md).
 
 - **Acquisition metadata needs far less internal RAM.** The 64-entry read-metadata queue is allocated apart from the internal acquisition block, so the heap can place it in external RAM. On an application with a small internal pool the previous 17 KB internal block left about 1 KB of DMA-capable memory.

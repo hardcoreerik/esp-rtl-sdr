@@ -288,3 +288,7 @@ separately from consumer delivery. See API_REFERENCE.md for the state,
 deadline and timestamp contract. Steady-state transport faults retain USB
 ownership; they do not authorize cancellation. No hard real-time watchdog
 guarantee or RF-validity guarantee is implied.
+
+### Temporary identification ownership
+
+Discovery-only identification reserves the USB address until its SDK handle closes. A known detached probe or probe with outstanding EP0 ownership cannot be promoted. A deferred close retains its claim. Discovery can temporarily omit a contended address; applications must tolerate asynchronous detach after READY.

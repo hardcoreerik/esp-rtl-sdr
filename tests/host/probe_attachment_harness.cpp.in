@@ -1,0 +1,121 @@
+#include "esp_rtl_sdr.h"
+#include "rtl_multi.hpp"
+#include "rtl_probe_attachment.hpp"
+#include <cstdio>
+#include <atomic>
+#include <cstdint>
+#define RTL_LOGW(...) ((void)0)
+#define RTL_LOGI(...) ((void)0)
+#define RTL_LOGE(...) ((void)0)
+#define pdTRUE 1
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) ((void)0)
+using usb_device_handle_t=void*;
+struct usb_device_desc_t {};
+struct usb_device_info_t {};
+struct usb_config_desc_t { uint16_t wTotalLength=2; };
+enum {USB_HOST_CLIENT_EVENT_NEW_DEV,USB_HOST_CLIENT_EVENT_DEV_GONE};
+struct usb_host_client_event_msg_t {
+    int event=USB_HOST_CLIENT_EVENT_DEV_GONE;
+    struct { uint8_t address; } new_dev{};
+    struct { void *dev_hdl; } dev_gone{};
+};
+enum class RtlProfileId { Unknown, Supported };
+struct DeviceCandidate {
+    uint8_t addr=0,parent_addr=0,hub_port=0;
+    esp_rtl_sdr_device_info_t info{};
+    RtlProfileId profile=RtlProfileId::Unknown;
+    bool valid=false;
+};
+struct esp_rtl_sdr_handle {
+    void *client=reinterpret_cast<void*>(1),*dev=nullptr,*probe_q=nullptr;
+    rtl_probe::Attachment<void*> attachment;
+    int attachment_mux=0;
+    bool device_gone=false, deferred=false;
+    std::atomic<bool> ctrl_inflight{false};
+    uint8_t deferred_addr=0,open_addr=0,usb_parent_addr=0,usb_hub_port=0,logical_index=0;
+    esp_rtl_sdr_device_info_t info{};
+    RtlProfileId profile=RtlProfileId::Unknown;
+};
+static struct { RtlClaimTable claims{}; unsigned claim_conflicts=0,new_dev_events=0,gone_events=0; } s_usb_session;
+static esp_rtl_sdr_handle *owner;
+static void *dongle=reinterpret_cast<void*>(10),*other=reinterpret_cast<void*>(20);
+enum class Inject { None, OpenFailure, GoneInOpen, GoneInIdentify, GoneInTopology, OtherGoneInOpen, GoneInClose, FailClose, UnknownProfile, ActiveGoneInIdentify, ControlOwned };
+static Inject inject;
+static unsigned opens,closes,identifies,interrupts;
+static bool claim_seen;
+static void client_event_cb(const usb_host_client_event_msg_t*,void*);
+static void gone(esp_rtl_sdr_handle *h,void *dev) {
+    usb_host_client_event_msg_t ev;ev.dev_gone.dev_hdl=dev;client_event_cb(&ev,h);
+}
+static bool session_lock(){return true;}
+static void session_unlock(){}
+static bool has_deferred_close(esp_rtl_sdr_handle*h){return h->deferred;}
+static void release_probe_claim(esp_rtl_sdr_handle*h,uint8_t a){rtl_claim_release(&s_usb_session.claims,a,h->logical_index);}
+static bool close_device_safely(esp_rtl_sdr_handle*h,void*,uint8_t addr){
+    ++closes;
+    if(inject==Inject::GoneInClose)gone(h,dongle);
+    if(inject==Inject::FailClose || h->ctrl_inflight){h->deferred=true;h->deferred_addr=addr;return false;}
+    release_probe_claim(h,addr);return true;
+}
+static esp_err_t usb_host_device_open(void*,uint8_t addr,void**out){
+    ++opens;claim_seen=rtl_claim_find(&s_usb_session.claims,addr)>=0;
+    if(inject==Inject::OpenFailure)return ESP_ERR_INVALID_STATE;
+    if(inject==Inject::GoneInOpen)gone(owner,dongle);
+    if(inject==Inject::OtherGoneInOpen)gone(owner,other);
+    *out=dongle;return ESP_OK;
+}
+static esp_err_t usb_host_get_device_descriptor(void*,const usb_device_desc_t**out){static usb_device_desc_t d;*out=&d;return ESP_OK;}
+static esp_err_t usb_host_device_info(void*,usb_device_info_t*){return ESP_OK;}
+static esp_err_t usb_host_get_active_config_descriptor(void*,const usb_config_desc_t**out){static usb_config_desc_t c;*out=&c;return ESP_OK;}
+namespace rtl_usb {static bool config_has_bulk_in(const uint8_t*,size_t,uint8_t){return true;}}
+static RtlProfileId identify_profile(esp_rtl_sdr_handle*h,void*,const usb_device_desc_t*,const usb_device_info_t*,esp_rtl_sdr_device_info_t*out){
+    ++identifies;out->present=true;
+    if(inject==Inject::GoneInIdentify)gone(h,dongle);
+    if(inject==Inject::ActiveGoneInIdentify)gone(h,other);
+    if(inject==Inject::ControlOwned)h->ctrl_inflight=true;
+    return inject==Inject::UnknownProfile?RtlProfileId::Unknown:RtlProfileId::Supported;
+}
+static void fill_topology(usb_device_info_t*,uint8_t*p,uint8_t*port){*p=0;*port=1;if(inject==Inject::GoneInTopology)gone(owner,dongle);}
+static void apply_profile_to_handle(esp_rtl_sdr_handle*h,RtlProfileId p,const esp_rtl_sdr_device_info_t&info){h->profile=p;h->info=info;}
+static void usb_fault_guard_disarm(){}
+static int xQueueSend(void*,const uint8_t*,unsigned){return pdTRUE;}
+static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){++interrupts;}
+#include "esp_rtl_sdr_acquisition.h"
+// ACTUAL_PROBE
+#define CHECK(x) do{if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);return 1;}++checks;}while(0)
+static void init(esp_rtl_sdr_handle&h,Inject i){owner=&h;inject=i;opens=closes=identifies=interrupts=0;claim_seen=false;rtl_claim_clear(&s_usb_session.claims);}
+int main(){
+    int checks=0; DeviceCandidate c{};
+    esp_rtl_sdr_handle normal;init(normal,Inject::None);
+    CHECK(probe_candidate(&normal,1,&c,false)&&c.valid&&opens==1&&closes==1&&claim_seen&&!normal.dev&&!normal.attachment.temporary&&!rtl_claim_count(&s_usb_session.claims));
+    CHECK(probe_candidate(&normal,1,&c,true)&&normal.dev==dongle&&normal.attachment.active==dongle&&rtl_claim_count(&s_usb_session.claims)==1);
+    gone(&normal,other);CHECK(!normal.device_gone&&!interrupts);
+    gone(&normal,dongle);CHECK(normal.device_gone&&interrupts==1);
+    CHECK(!probe_candidate(&normal,1,&c,true)&&opens==2);
+    esp_rtl_sdr_handle early;init(early,Inject::GoneInOpen);
+    CHECK(!probe_candidate(&early,1,&c,true)&&!early.dev&&!early.device_gone&&closes==1&&!identifies&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle mid;init(mid,Inject::GoneInIdentify);
+    CHECK(!probe_candidate(&mid,1,&c,true)&&!mid.dev&&identifies==1&&closes==1&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle late;init(late,Inject::GoneInTopology);
+    CHECK(!probe_candidate(&late,1,&c,true)&&!late.dev&&closes==1&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle uncertain;init(uncertain,Inject::OtherGoneInOpen);
+    CHECK(!probe_candidate(&uncertain,1,&c,true)&&!uncertain.dev&&closes==1);
+    esp_rtl_sdr_handle closing;init(closing,Inject::GoneInClose);
+    CHECK(!probe_candidate(&closing,1,&c,false)&&!c.valid&&!closing.dev&&closes==1&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle failed;init(failed,Inject::OpenFailure);
+    CHECK(!probe_candidate(&failed,1,&c,true)&&!failed.attachment.opening&&!rtl_claim_count(&s_usb_session.claims)&&!closes);
+    esp_rtl_sdr_handle deferred;init(deferred,Inject::FailClose);
+    CHECK(!probe_candidate(&deferred,1,&c,false)&&deferred.deferred&&deferred.deferred_addr==1&&rtl_claim_count(&s_usb_session.claims)==1);
+    CHECK(!probe_candidate(&deferred,2,&c,false)&&opens==1);
+    esp_rtl_sdr_handle competitor;competitor.logical_index=1;owner=&competitor;inject=Inject::None;
+    CHECK(!probe_candidate(&competitor,1,&c,true)&&opens==1);
+    esp_rtl_sdr_handle unknown;init(unknown,Inject::UnknownProfile);
+    CHECK(!probe_candidate(&unknown,1,&c,true)&&closes==1&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle owned;init(owned,Inject::ControlOwned);
+    CHECK(!probe_candidate(&owned,1,&c,true)&&!owned.dev&&owned.deferred&&rtl_claim_count(&s_usb_session.claims)==1);
+    esp_rtl_sdr_handle active;init(active,Inject::ActiveGoneInIdentify);
+    active.dev=other;active.attachment.active=other;active.open_addr=2;CHECK(rtl_claim_try(&s_usb_session.claims,2,active.logical_index));
+    CHECK(!probe_candidate(&active,1,&c,false)&&active.device_gone&&active.dev==other&&interrupts==1&&rtl_claim_count(&s_usb_session.claims)==1);
+    std::printf("actual probe attachment checks=%d PASS\n",checks);
+}

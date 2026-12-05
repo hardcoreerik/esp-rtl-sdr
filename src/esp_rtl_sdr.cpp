@@ -34,6 +34,7 @@
 
 #include "rtl_profile.hpp"
 #include "rtl_progress.hpp"
+#include "rtl_probe_attachment.hpp"
 #include "rtl_tuner.hpp"
 #include "e4000.hpp"
 #include "transfers_blog_v3.hpp"
@@ -353,6 +354,8 @@ struct esp_rtl_sdr_handle {
     bool client_registered = false;
     usb_host_client_handle_t client = nullptr;
     usb_device_handle_t dev = nullptr;
+    portMUX_TYPE attachment_mux = portMUX_INITIALIZER_UNLOCKED;
+    rtl_probe::Attachment<usb_device_handle_t> attachment;
     bool iface_claimed = false;
     QueueHandle_t probe_q = nullptr;
     std::atomic<bool> device_gone{false}; /* cleared only after the device is closed */
@@ -927,7 +930,10 @@ static bool close_opened_device(esp_rtl_sdr_handle *h)
             usb_host_interface_release(h->client, h->dev, 0) == ESP_OK)
             h->iface_claimed = false;
         if (!h->iface_claimed && usb_host_device_close(h->client, h->dev) == ESP_OK) {
+            portENTER_CRITICAL(&h->attachment_mux);
+            h->attachment.closed_active();
             h->dev = nullptr;
+            portEXIT_CRITICAL(&h->attachment_mux);
             closed = true;
         }
     }
@@ -3495,9 +3501,10 @@ static RtlProfileId identify_profile(esp_rtl_sdr_handle *h, usb_device_handle_t 
 static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate *out,
                             bool keep_open)
 {
-    if (h == nullptr || out == nullptr || h->client == nullptr) {
+    if (h == nullptr || out == nullptr || h->client == nullptr || h->device_gone) {
         return false;
     }
+    out->valid = false;
     /* Already owning this address. */
     if (h->dev != nullptr && h->open_addr == addr) {
         out->addr = addr;
@@ -3509,42 +3516,45 @@ static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate
         return true;
     }
     if (has_deferred_close(h)) return false;
-    if (keep_open) {
-        if (!session_lock()) {
-            return false;
-        }
-        const bool taken =
-            rtl_claim_taken_by_other(&s_usb_session.claims, addr, h->logical_index);
-        if (taken) {
-            s_usb_session.claim_conflicts++;
-            session_unlock();
-            RTL_LOGW(h, "USB addr=%u already claimed by another handle",
-                     static_cast<unsigned>(addr));
-            return false;
-        }
-        if (!rtl_claim_try(&s_usb_session.claims, addr, h->logical_index)) {
-            s_usb_session.claim_conflicts++;
-            session_unlock();
-            RTL_LOGW(h, "USB addr=%u claim table full", static_cast<unsigned>(addr));
-            return false;
-        }
-        session_unlock();
-    }
+    if (!session_lock()) return false;
+    const bool reserved = rtl_claim_find(&s_usb_session.claims, addr) < 0 &&
+                          rtl_claim_try(&s_usb_session.claims, addr, h->logical_index);
+    if (!reserved) ++s_usb_session.claim_conflicts;
+    session_unlock();
+    if (!reserved) return false;
+
+    portENTER_CRITICAL(&h->attachment_mux);
+    const bool begun = h->attachment.begin();
+    portEXIT_CRITICAL(&h->attachment_mux);
+    if (!begun) { release_probe_claim(h, addr); return false; }
     usb_device_handle_t dev = nullptr;
-    if (usb_host_device_open(h->client, addr, &dev) != ESP_OK) {
-        if (keep_open) {
-            if (session_lock()) {
-                rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
-                session_unlock();
-            }
-        }
-        return false;
-    }
+    const esp_err_t opened = usb_host_device_open(h->client, addr, &dev);
+    portENTER_CRITICAL(&h->attachment_mux);
+    h->attachment.opened(opened == ESP_OK ? dev : nullptr);
+    portEXIT_CRITICAL(&h->attachment_mux);
+    if (opened != ESP_OK) { release_probe_claim(h, addr); return false; }
+
+    // Even failed closes retain the address claim in deferred_close.
+    const auto close_probe = [&]() {
+        const bool closed = close_device_safely(h, dev, addr);
+        portENTER_CRITICAL(&h->attachment_mux);
+        const bool was_usable = h->attachment.usable(dev) && !h->device_gone;
+        h->attachment.end_temporary();
+        portEXIT_CRITICAL(&h->attachment_mux);
+        return closed && was_usable;
+    };
+    const auto usable = [&]() {
+        portENTER_CRITICAL(&h->attachment_mux);
+        const bool ok = h->attachment.usable(dev) && !h->device_gone && !h->ctrl_inflight;
+        portEXIT_CRITICAL(&h->attachment_mux);
+        return ok;
+    };
+    if (!usable()) { (void)close_probe(); return false; }
     const usb_device_desc_t *dd = nullptr;
     usb_device_info_t info{};
     if (usb_host_get_device_descriptor(dev, &dd) != ESP_OK ||
         usb_host_device_info(dev, &info) != ESP_OK) {
-        (void)close_device_safely(h, dev, keep_open ? addr : 0);
+        (void)close_probe();
         return false;
     }
     esp_rtl_sdr_device_info_t di{};
@@ -3559,8 +3569,8 @@ static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate
         RTL_LOGW(h, "usb addr=%u: no usable bulk IN endpoint in the configuration descriptor",
                  static_cast<unsigned>(addr));
     }
-    if (profile == RtlProfileId::Unknown || !usable_config) {
-        (void)close_device_safely(h, dev, keep_open ? addr : 0);
+    if (profile == RtlProfileId::Unknown || !usable_config || !usable()) {
+        (void)close_probe();
         return false;
     }
     uint8_t parent_addr = 0;
@@ -3572,15 +3582,28 @@ static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate
     out->info = di;
     out->profile = profile;
     out->valid = true;
-    if (keep_open && h->dev == nullptr) {
-        h->dev = dev;
-        h->open_addr = addr;
-        h->usb_parent_addr = parent_addr;
-        h->usb_hub_port = hub_port;
-        apply_profile_to_handle(h, profile, di);
-        return true;
+    if (keep_open) {
+        // Promotion and DEV_GONE classification share one identity fence.
+        portENTER_CRITICAL(&h->attachment_mux);
+        const bool promoted = !h->device_gone && !h->ctrl_inflight && h->dev == nullptr && h->attachment.promote(dev);
+        if (promoted) h->dev = dev;
+        portEXIT_CRITICAL(&h->attachment_mux);
+        if (promoted) {
+            h->open_addr = addr;
+            h->usb_parent_addr = parent_addr;
+            h->usb_hub_port = hub_port;
+            apply_profile_to_handle(h, profile, di);
+            out->valid = !h->device_gone;
+            return out->valid;
+        }
+        (void)close_probe();
+        out->valid = false;
+        return false;
     }
-    return close_device_safely(h, dev, keep_open ? addr : 0);
+    const bool valid = usable();
+    const bool closed = close_probe();
+    out->valid = valid && closed;
+    return out->valid;
 }
 
 static void rebuild_candidate_list(esp_rtl_sdr_handle *h)
@@ -3609,8 +3632,10 @@ static void rebuild_candidate_list(esp_rtl_sdr_handle *h)
          * already identified by its owner, so it is carried through as a
          * candidate without being touched. Only unclaimed addresses get
          * the invasive probe. */
-        if (rtl_claim_taken_by_other(&s_usb_session.claims, addrs[i],
-                                     h->logical_index)) {
+        if (!session_lock()) return;
+        const bool held_by_other = rtl_claim_taken_by_other(&s_usb_session.claims, addrs[i], h->logical_index);
+        session_unlock();
+        if (held_by_other) {
             DeviceCandidate held{};
             held.addr = addrs[i];
             h->candidates[h->candidate_count++] = held;
@@ -3776,14 +3801,18 @@ static void client_event_cb(const usb_host_client_event_msg_t *event, void *arg)
         if (!queued) {
             RTL_LOGE(h, "usb probe_queue_full addr=%u", static_cast<unsigned>(addr));
         }
-    } else if (event->event == USB_HOST_CLIENT_EVENT_DEV_GONE &&
-               event->dev_gone.dev_hdl == h->dev) {
-        if (session_lock()) {
+    } else if (event->event == USB_HOST_CLIENT_EVENT_DEV_GONE) {
+        portENTER_CRITICAL(&h->attachment_mux);
+        const bool active = h->attachment.gone(event->dev_gone.dev_hdl);
+        if (active) {
+            h->device_gone = true;
+            acquisition_interrupt(h, ESP_RTL_SDR_ACQ_DISCONNECTED);
+        }
+        portEXIT_CRITICAL(&h->attachment_mux);
+        if (active && session_lock()) {
             s_usb_session.gone_events++;
             session_unlock();
         }
-        acquisition_interrupt(h, ESP_RTL_SDR_ACQ_DISCONNECTED);
-        h->device_gone = true;
     }
 }
 
@@ -5865,7 +5894,7 @@ esp_err_t esp_rtl_sdr_select_device(esp_rtl_sdr_handle_t handle, size_t index)
             set_error_unlocked(handle, re);
             return re;
         }
-        if (handle->destroying || handle->start_inflight || handle->stop_inflight ||
+        if (handle->device_gone || handle->destroying || handle->start_inflight || handle->stop_inflight ||
             handle->state == ESP_RTL_SDR_STATE_STREAMING ||
             handle->state == ESP_RTL_SDR_STATE_STOPPING ||
             handle->state == ESP_RTL_SDR_STATE_STARTING) {
@@ -5895,7 +5924,7 @@ esp_err_t esp_rtl_sdr_select_device(esp_rtl_sdr_handle_t handle, size_t index)
             handle->info.present = false;
         }
         open_selected_candidate(handle, false); /* no callback under lock */
-        if (handle->dev == nullptr) {
+        if (handle->dev == nullptr || handle->device_gone) {
             set_error_unlocked(handle, ESP_RTL_SDR_ERR_NO_DEVICE);
             return ESP_RTL_SDR_ERR_NO_DEVICE;
         }
@@ -5934,7 +5963,7 @@ esp_err_t esp_rtl_sdr_select_device_serial(esp_rtl_sdr_handle_t handle, const ch
             set_error_unlocked(handle, re);
             return re;
         }
-        if (handle->destroying || handle->start_inflight || handle->stop_inflight ||
+        if (handle->device_gone || handle->destroying || handle->start_inflight || handle->stop_inflight ||
             handle->state == ESP_RTL_SDR_STATE_STREAMING ||
             handle->state == ESP_RTL_SDR_STATE_STOPPING ||
             handle->state == ESP_RTL_SDR_STATE_STARTING) {
@@ -5971,7 +6000,7 @@ esp_err_t esp_rtl_sdr_select_device_serial(esp_rtl_sdr_handle_t handle, const ch
             handle->info.present = false;
         }
         open_selected_candidate(handle, false);
-        if (handle->dev == nullptr) {
+        if (handle->dev == nullptr || handle->device_gone) {
             set_error_unlocked(handle, ESP_RTL_SDR_ERR_NO_DEVICE);
             return ESP_RTL_SDR_ERR_NO_DEVICE;
         }

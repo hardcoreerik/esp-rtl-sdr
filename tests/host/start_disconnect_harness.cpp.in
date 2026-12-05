@@ -1,3 +1,6 @@
+#include "rtl_probe_attachment.hpp"
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) ((void)0)
 #include "esp_rtl_sdr.h"
 #include <atomic>
 #include <cstdio>
@@ -12,6 +15,7 @@ struct esp_rtl_sdr_handle {
     std::atomic<bool> device_gone{false}, start_inflight{false},stop_inflight{false};
     std::atomic<bool> ep0_sideband_busy{false};
     void *dev = reinterpret_cast<void *>(1), *probe_q = nullptr;
+    int attachment_mux=0; rtl_probe::Attachment<void*> attachment;
     void *client = reinterpret_cast<void *>(3), *ctrl_mutex = reinterpret_cast<void *>(4);
     bool iface_claimed = false;
     uint8_t usb_parent_addr = 0, usb_hub_port = 0, logical_index = 0;

@@ -263,3 +263,72 @@ No new heap allocation path; additional atomic storage and callback
 accounting; physical free-memory and CPU effects not measured.
 Logs build/p0-diagnostics-host-build.log, build/p0-diagnostics-host-tests.log,
 build/p0-diagnostics-idf.log.
+
+## P0.1/P0.4 milestone C: temporary identification ownership (2026-12-05)
+
+Source review of ESP-IDF 5.5.4 usb_host.c (usb_host_device_open,
+USBH_EVENT_DEV_GONE and usb_host_device_close) confirms that client
+DEV_GONE identifies an SDK handle, and the open call publishes its output
+after recording the opened address. A temporary identification open
+previously was not tracked by the driver event callback, which only
+compared the event to the active device pointer. An unplug during an
+invasive probe could therefore be ignored before attachment publication.
+Unclaimed descriptor/tuner probes also had a check/open race with other
+receiver handles, because only keep-open probes reserved the claim.
+
+Reserve a shared address claim for every identification open, including
+discovery-only probes. Claim-table reads during candidate rebuild now
+take the shared session lock; the reservation itself is authoritative.
+Release on open failure or confirmed close; a failed close retains the
+claim and handle in existing deferred-close ownership. Claim capacity can
+temporarily limit discovery, deliberately fail closed. Do not perform
+invasive probes against another receiver's claimed address.
+
+Track opening, temporary and active identity under a short attachment
+critical section. DEV_GONE during open-before-pointer publication
+conservatively invalidates that probe on an unmatched event. DEV_GONE
+during identification or before promotion invalidates the temporary
+attachment, not an unrelated active receiver. Promotion and detach
+classification are serialized. Outstanding control ownership prevents
+promotion. Active close clears the identity only after the SDK closes
+successfully. Active detach still marks acquisition discontinuity.
+No blocking USB call or session mutex acquisition inside the identity
+critical section; active detach takes the acquisition metadata mux
+inside it, with no reverse order in the reviewed paths.
+
+Host 28/28 suites, 18 checks exercising actual probe_candidate and
+client_event_cb with the production identity helper and real claim table:
+normal discovery and bind, detach before open returns, detach during
+identification, topology and close, unrelated early detach, active detach,
+open failure, failed close/retained claim, competitor rejection, unknown
+profile, outstanding EP0. Existing control-close harness covers actual
+deferred close retry. Deterministic injected interleavings, not physical
+USB or proof of all SDK event orderings. Native ESP-IDF 5.5.4 app 0x61910
+(399632 bytes, 62% free), +624 bytes versus abde44d. No new heap allocation
+path or public API; physical memory and timing impact unmeasured. Existing
+Python venv warning persists. Logs build/p0-probe-host-build.log,
+build/p0-probe-host-tests.log and build/p0-probe-idf.log.
+
+Run from the isolated checkout:
+```powershell
+cmake -S tests/host -B build/host-vs -G "Visual Studio 17 2022"
+cmake --build build/host-vs --config Debug --parallel 4
+ctest --test-dir build/host-vs -C Debug --output-on-failure | Tee-Object build/p0-probe-host-tests.log
+& build/host-vs/Debug/esp_rtl_sdr_probe_attachment_tests.exe
+```
+Expect 28/28, actual probe attachment checks=18 PASS. Build the native
+p4_retune_benchmark with ESP-IDF 5.5.4; no flash in the engineering session.
+
+Residual limitations: this fences observed driver events, not an SDK
+event lost before its opened-address registration, nor a guarantee
+against SDK handle reuse with queued stale events. An event can arrive
+after successful discovery or before application delivery of READY; apps
+must handle asynchronous detach. Temporary hub-control handles are not
+covered by the SDR identification identity helper. Multi-handle physical
+enumeration and unplug/replug remain open. Control mailbox, callback
+ownership and legacy metrics synchronization remain separate P0 work.
+Gemini: after current tests finish and explicit integration, validate
+descriptor-only and invasive tuner-probe paths, unplug during bind,
+replug and rebind, two receivers contending for an address, and failed
+close/retry; no false ready for a known detached temporary attachment,
+no lost claim, no double release or HCD assertion.

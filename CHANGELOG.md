@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **P0 EP0/deferred close:** publish control retirement after final semaphore access, serialize temporary opens and retries, retain failed-close handles and claims, block new temporary opens until retirement. 26 host suites and native build pass; hardware enumeration/replug pending.
+
 - **P0 unplug ownership:** retain active attachment and claim until bulk/EP0 retirement, interface release and device close succeed; defer safely on contention, refuse rebind/uninstall on failed close. No forced cancellation in client detach path. Host and native build verified; physical hotplug pending.
 
 - **7760112 follow-up smoke (2026-12-05):** flashed and passed 100-retune target (106/0 checkpoint, no reported gaps/losses/ring drops/USB errors), 4 x 16 KiB at 240 kS/s. Median 203.608 ms to first IQ, 116 timing rows. Extended soak and reception comparison remain open.

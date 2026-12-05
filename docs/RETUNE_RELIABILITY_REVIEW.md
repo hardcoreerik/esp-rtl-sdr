@@ -133,3 +133,44 @@ Gemini: pin the exact later revision after the active soak ends. Test unplug
 while streaming, while retuning, during start/stop and repeated replug.
 Require no premature IDLE, no stale callback, no old device claim after
 successful retirement, successful rebind or explicit retained FAULT.
+
+## P0.1 milestone B: EP0 retirement and deferred probe ownership
+
+The control callback previously cleared ctrl_inflight before its final
+semaphore access. A timed-out submitter could allow a new control transfer
+or close while the previous callback was still using that semaphore.
+The callback now gives the semaphore first and publishes retirement last;
+a woken waiter verifies retirement before reading/reusing the transfer.
+A timed-out outstanding transfer still cannot be resubmitted. Client-task
+temporary control submissions try the mutex without waiting, so an app
+waiting for client events cannot be blocked by the client waiting for it.
+
+Temporary probe/hub opens and deferred closes now share the API lock;
+the client takes it nonblocking after pumping events, emits READY/ENUMERATED
+outside it, and does not probe during pending detach or destruction.
+A failed temporary close parks the handle and (for a keep-open probe) its
+logical claim. Further temporary opens are blocked until retry succeeds.
+A deferred close is never treated as a successful probe. Once closed, a
+rescan is requested if no active attachment exists. Hub power-cycle API
+uses the same admission lock and can return BUSY if a close is pending.
+The client must still be able to pump events while an application holds
+the API lock and waits on EP0.
+
+Host 26/26 suites, 15 actual control/deferred-close checks: give-before-
+retire, normal submit, early wake, timeout/late callback, no reuse while
+owned, failed close, retry and one logical claim release, lock contention.
+Native ESP-IDF 5.5.4 app 0x608c0 bytes (62% free), -352 bytes vs milestone A.
+One byte claim-address field added, no new dynamic allocations; physical
+RAM and USB timing not measured. Python environment warning only in captured
+incremental build. Logs build/p0-ctrl-config.log, build/p0-ctrl-host-build.log,
+build/p0-ctrl-host-tests.log, build/p0-ctrl-idf.log.
+
+Run the standard full host build/test and additionally:
+```powershell
+& build/host-vs/Debug/esp_rtl_sdr_control_close_tests.exe
+```
+Expected 15 checks PASS. No physical test in this session. Remaining risks:
+device-gone during a temporary probe before active publication, multi-handle
+probe/claim interleavings, lifecycle admission and state synchronization.
+Gemini should verify fresh enumeration, multiple replug cycles, delayed
+EP0 completion and close retry, with no orphaned handle or double claim.

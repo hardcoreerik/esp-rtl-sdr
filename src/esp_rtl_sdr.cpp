@@ -386,6 +386,7 @@ struct esp_rtl_sdr_handle {
      *  client task (or install/uninstall with it stopped) touches this list. */
     static constexpr size_t kMaxDeferredClose = 4;
     usb_device_handle_t deferred_close[kMaxDeferredClose]{};
+    uint8_t deferred_claim_addr = 0;
 
     usb_transfer_t **bulk = nullptr;
     uint32_t bulk_num = 0;
@@ -780,8 +781,9 @@ static void ctrl_cb(usb_transfer_t *xfer)
     h->ctrl_stall = (xfer->status == USB_TRANSFER_STATUS_STALL);
     h->ctrl_data_len = rtl_usb::ctrl_data_bytes(xfer->actual_num_bytes);
     h->ctrl_callback_us = esp_timer_get_time();
-    h->ctrl_inflight.store(false, std::memory_order_release);
+    // Wake first; retirement is the callback's final access to the handle.
     xSemaphoreGive(h->ctrl_sem);
+    h->ctrl_inflight.store(false, std::memory_order_release);
 }
 
 static void clear_profile_runtime_state(esp_rtl_sdr_handle *h)
@@ -851,82 +853,60 @@ static bool wait_ctrl_idle(esp_rtl_sdr_handle *h, uint32_t timeout_ms)
     return true;
 }
 
-static void defer_device_close(esp_rtl_sdr_handle *h, usb_device_handle_t dev)
+/* Temporary probe/hub handles only. All opens, closes and retries are
+ * serialized by the API lock (uninstall may retry after worker join).
+ * No new temporary open while a deferred handle exists. */
+static bool has_deferred_close(const esp_rtl_sdr_handle *h)
 {
-    for (usb_device_handle_t &slot : h->deferred_close) {
-        if (slot == dev) {
-            return;
-        }
-    }
-    for (usb_device_handle_t &slot : h->deferred_close) {
-        if (slot == nullptr) {
-            slot = dev;
-            ESP_LOGW(TAG, "device close deferred until the control transfer completes");
-            return;
-        }
-    }
-    ESP_LOGE(TAG, "device close deferred list full: handle leaked");
+    for (auto dev : h->deferred_close) if (dev) return true;
+    return false;
 }
 
-/* usb_host_device_close() asserts if a control transfer is still in flight on
- * the device (seen on a Tab5 when a dongle dropped out mid-init). Let it
- * complete first, then close under ctrl_mutex so no new transfer can start.
- * If it never completes, park the handle for retry_deferred_closes() rather
- * than crash or lose it. Returns true when the device was closed. */
-static bool close_device_safely(esp_rtl_sdr_handle *h, usb_device_handle_t dev)
+static void release_probe_claim(esp_rtl_sdr_handle *h, uint8_t addr)
 {
-    if (h == nullptr || h->client == nullptr || dev == nullptr) {
-        return false;
+    if (addr && session_lock()) {
+        rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
+        session_unlock();
     }
-    const uint32_t wait_ms = h->cfg.control_timeout_ms + 500;
-    (void)wait_ctrl_idle(h, wait_ms);  // lets a submitter finish and drop ctrl_mutex
-    /* A holder can keep ctrl_mutex through all three attempts of
-     * ctrl_transfer_locked(), each up to control_timeout_ms + 200 ms, plus
-     * the STALL back-off. ctrl_inflight is false during that back-off, so
-     * only holding the lock proves no further attempt can reach dev. */
-    const uint32_t lock_ms = 3 * (h->cfg.control_timeout_ms + 200) + 200;
-    if (h->ctrl_mutex == nullptr ||
-        xSemaphoreTake(h->ctrl_mutex, pdMS_TO_TICKS(lock_ms)) != pdTRUE) {
-        ESP_LOGE(TAG, "device close skipped: control transfer path still busy");
-        defer_device_close(h, dev);
-        return false;
-    }
-    bool closed = false;
-    if (wait_ctrl_idle(h, wait_ms)) {
-        closed = usb_host_device_close(h->client, dev) == ESP_OK;
-    } else {
-        ESP_LOGE(TAG, "device close skipped: control transfer still in flight");
-    }
-    xSemaphoreGive(h->ctrl_mutex);
-    if (!closed) {
-        defer_device_close(h, dev);
-    }
-    return closed;
 }
 
-/* Client task: close parked handles once the control path is idle. Never
- * blocks, so it can run on every event pass. */
+static bool close_device_safely(esp_rtl_sdr_handle *h, usb_device_handle_t dev,
+                                uint8_t claim_addr = 0)
+{
+    if (!h || !h->client || !dev) return false;
+    if (h->ctrl_mutex && xSemaphoreTake(h->ctrl_mutex, 0) == pdTRUE) {
+        const bool closed = !h->ctrl_inflight &&
+                            usb_host_device_close(h->client, dev) == ESP_OK;
+        xSemaphoreGive(h->ctrl_mutex);
+        if (closed) {
+            release_probe_claim(h, claim_addr);
+            return true;
+        }
+    }
+    // Admission forbids another open while this slot is occupied.
+    h->deferred_close[0] = dev;
+    h->deferred_claim_addr = claim_addr;
+    ESP_LOGW(TAG, "temporary device close deferred; new probe opens blocked");
+    return false;
+}
+
 static void retry_deferred_closes(esp_rtl_sdr_handle *h)
 {
-    if (h->client == nullptr || h->ctrl_mutex == nullptr ||
-        h->ctrl_inflight.load(std::memory_order_acquire)) {
-        return;
-    }
-    bool any = false;
-    for (usb_device_handle_t slot : h->deferred_close) {
-        any |= slot != nullptr;
-    }
-    if (!any || xSemaphoreTake(h->ctrl_mutex, 0) != pdTRUE) {
-        return;
-    }
+    if (!h->client || !h->ctrl_mutex || !has_deferred_close(h) ||
+        h->ctrl_inflight || xSemaphoreTake(h->ctrl_mutex, 0) != pdTRUE) return;
     for (usb_device_handle_t &slot : h->deferred_close) {
-        if (slot != nullptr && !h->ctrl_inflight.load(std::memory_order_acquire) &&
-            usb_host_device_close(h->client, slot) == ESP_OK) {
-            ESP_LOGI(TAG, "deferred device close completed");
+        if (slot && !h->ctrl_inflight && usb_host_device_close(h->client, slot) == ESP_OK) {
             slot = nullptr;
+            release_probe_claim(h, h->deferred_claim_addr);
+            h->deferred_claim_addr = 0;
+            ESP_LOGI(TAG, "deferred device close completed");
         }
     }
     xSemaphoreGive(h->ctrl_mutex);
+    if (!has_deferred_close(h) && !h->destroying && !h->dev && h->probe_q) {
+        const uint8_t rescan = 0;
+        (void)xQueueSend(h->probe_q, &rescan, 0);
+    }
 }
 
 /* Active attachments retain their claim until close succeeds. Caller
@@ -1023,7 +1003,9 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
         } else {
             completed = xSemaphoreTake(h->ctrl_sem, wait_ticks) == pdTRUE;
         }
-        if (!completed) {
+        // A woken task can preempt the callback before its retirement store.
+        // Do not reuse the shared transfer or its semaphore until that store.
+        if (!completed || !wait_ctrl_idle(h, 200)) {
             final_err = ESP_RTL_SDR_ERR_TIMEOUT;
             break;
         }
@@ -1072,7 +1054,8 @@ static esp_err_t ctrl_submit_device(esp_rtl_sdr_handle *h, usb_device_handle_t d
     if (h->ctrl_xfer == nullptr || dev == nullptr) {
         return ESP_RTL_SDR_ERR_USB;
     }
-    xSemaphoreTake(h->ctrl_mutex, portMAX_DELAY);
+    if (xSemaphoreTake(h->ctrl_mutex, xTaskGetCurrentTaskHandle() == h->client_task ? 0 : portMAX_DELAY) != pdTRUE)
+        return ESP_RTL_SDR_ERR_BUSY;
     const esp_err_t err = ctrl_transfer_locked(h, dev, bm, bRequest, wValue, wIndex, data,
                                                wLength, expect_stall, response, response_length);
     xSemaphoreGive(h->ctrl_mutex);
@@ -3401,6 +3384,7 @@ static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate
         out->valid = true;
         return true;
     }
+    if (has_deferred_close(h)) return false;
     if (keep_open) {
         if (!session_lock()) {
             return false;
@@ -3436,13 +3420,7 @@ static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate
     usb_device_info_t info{};
     if (usb_host_get_device_descriptor(dev, &dd) != ESP_OK ||
         usb_host_device_info(dev, &info) != ESP_OK) {
-        close_device_safely(h, dev);
-        if (keep_open) {
-            if (session_lock()) {
-                rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
-                session_unlock();
-            }
-        }
+        (void)close_device_safely(h, dev, keep_open ? addr : 0);
         return false;
     }
     esp_rtl_sdr_device_info_t di{};
@@ -3458,13 +3436,7 @@ static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate
                  static_cast<unsigned>(addr));
     }
     if (profile == RtlProfileId::Unknown || !usable_config) {
-        close_device_safely(h, dev);
-        if (keep_open) {
-            if (session_lock()) {
-                rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
-                session_unlock();
-            }
-        }
+        (void)close_device_safely(h, dev, keep_open ? addr : 0);
         return false;
     }
     uint8_t parent_addr = 0;
@@ -3484,14 +3456,7 @@ static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate
         apply_profile_to_handle(h, profile, di);
         return true;
     }
-    close_device_safely(h, dev);
-    if (keep_open) {
-        if (session_lock()) {
-            rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
-            session_unlock();
-        }
-    }
-    return true;
+    return close_device_safely(h, dev, keep_open ? addr : 0);
 }
 
 static void rebuild_candidate_list(esp_rtl_sdr_handle *h)
@@ -3636,7 +3601,7 @@ static void try_open_device(esp_rtl_sdr_handle *h, uint8_t addr)
     rebuild_candidate_list(h);
     if (!serial_matches_preferred(h, cand.info.serial) && h->preferred_serial[0] != '\0') {
         /* Not the preferred serial; leave closed unless no preference match later. */
-        open_selected_candidate(h);
+        open_selected_candidate(h, false);
         return;
     }
     /* Prefer explicit index when serial unset and bind is not ANY. */
@@ -3649,7 +3614,7 @@ static void try_open_device(esp_rtl_sdr_handle *h, uint8_t addr)
     }
     if (h->preferred_serial[0] == '\0' && h->preferred_device_index != ESP_RTL_SDR_BIND_ANY &&
         match_idx != h->preferred_device_index && h->candidate_count > 1) {
-        open_selected_candidate(h);
+        open_selected_candidate(h, false);
         return;
     }
     if (probe_candidate(h, addr, &cand, true)) {
@@ -3662,12 +3627,7 @@ static void try_open_device(esp_rtl_sdr_handle *h, uint8_t addr)
                  static_cast<int>(cand.info.high_speed));
         RTL_LOGI(h, "tuner=%s caps=0x%08x", rtl_profile_name(cand.profile),
                  static_cast<unsigned>(rtl_profile_device_capabilities(cand.profile)));
-        esp_rtl_sdr_event_cb_t cb = h->cfg.event_cb;
-        void *ctx = h->cfg.event_ctx;
-        if (cb) {
-            emit_after_unlock(h, ESP_RTL_SDR_EVT_ENUMERATED, &h->info, cb, ctx);
-            emit_after_unlock(h, ESP_RTL_SDR_EVT_READY, nullptr, cb, ctx);
-        }
+
     }
 }
 
@@ -3832,20 +3792,29 @@ static void client_task_fn(void *arg)
     auto *h = static_cast<esp_rtl_sdr_handle *>(arg);
     while (h->tasks_run) {
         usb_host_client_handle_events(h->client, pdMS_TO_TICKS(20));
-        retry_deferred_closes(h);
-        if (h->destroying) continue;
-        recover_failed_enumeration(h);
         (void)complete_pending_disconnect(h);
+        HandleLock admission(h, 0);
+        if (!admission.ok() || h->destroying) continue;
+        retry_deferred_closes(h);
+        if (has_deferred_close(h) || h->device_gone) continue;
+        recover_failed_enumeration(h);
         uint8_t addr = 0;
-        while (xQueueReceive(h->probe_q, &addr, 0) == pdTRUE) {
-            if (addr == 0) {
-                RTL_LOGI(h, "usb probe_rescan");
-                rebuild_candidate_list(h);
-                open_selected_candidate(h);
-            } else {
-                RTL_LOGI(h, "usb probe_begin addr=%u", static_cast<unsigned>(addr));
-                try_open_device(h, addr);
-            }
+        if (xQueueReceive(h->probe_q, &addr, 0) != pdTRUE) continue;
+        const bool had_device = h->dev != nullptr;
+        if (addr == 0) {
+            rebuild_candidate_list(h);
+            open_selected_candidate(h, false);
+        } else {
+            try_open_device(h, addr);
+        }
+        const bool opened = !had_device && h->dev != nullptr && !h->device_gone;
+        const auto info = h->info;
+        const auto cb = h->cfg.event_cb;
+        void *ctx = h->cfg.event_ctx;
+        admission.release();
+        if (opened && cb) {
+            emit_after_unlock(h, ESP_RTL_SDR_EVT_ENUMERATED, &info, cb, ctx);
+            emit_after_unlock(h, ESP_RTL_SDR_EVT_READY, nullptr, cb, ctx);
         }
     }
     worker_task_exit(h);
@@ -5556,6 +5525,9 @@ esp_err_t esp_rtl_sdr_hub_port_power_cycle(esp_rtl_sdr_handle_t handle, uint32_t
         return ESP_RTL_SDR_ERR_STALE_HANDLE;
     }
     esp_rtl_sdr_handle *h = handle;
+    HandleLock lk(h);
+    if (!lk.ok()) return ESP_RTL_SDR_ERR_TIMEOUT;
+    if (has_deferred_close(h)) return ESP_RTL_SDR_ERR_BUSY;
     if (h->client == nullptr) {
         return ESP_RTL_SDR_ERR_NOT_READY;
     }
@@ -5571,6 +5543,7 @@ esp_err_t esp_rtl_sdr_hub_port_power_cycle(esp_rtl_sdr_handle_t handle, uint32_t
 
     int hubs = 0;
     for (int i = 0; i < n; ++i) {
+        if (has_deferred_close(h)) break;
         usb_device_handle_t dev = nullptr;
         if (usb_host_device_open(h->client, addrs[i], &dev) != ESP_OK) {
             continue;

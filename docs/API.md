@@ -276,3 +276,7 @@ covers device capabilities, identity, recovery and board controls. Its
 covers both public headers and byte-associated metadata. The
 [dated Osmocom comparison](LIBRTLSDR_PARITY_2026-11-09.md) distinguishes implemented
 differences from physical acceptance and future proposals.
+
+### Pending USB close
+
+A failed close retains device ownership. Temporary probe opens are blocked until the retained close succeeds; hub power-cycle can return BUSY during this interval. Disconnect remains pending/FAULT until active attachment ownership retires and close succeeds. Do not start a replacement stream while teardown is pending.

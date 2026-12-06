@@ -24,6 +24,10 @@ public:
         uint32_t mask{};
         std::array<Request, count> requests{};
         explicit operator bool() const { return ticket != 0; }
+        Request get(Kind k) const {
+            const auto i = static_cast<unsigned>(k);
+            return i < count && (mask & bit(k)) ? requests[i] : Request{};
+        }
     };
     // Epoch and revisions share a monotonic identity source. Exhaustion fails
     // closed rather than allowing an ABA collision (practically unreachable at 64 bits).
@@ -57,10 +61,15 @@ public:
         std::lock_guard<Lock> guard(lock_);
         return pending_;
     }
-    Batch begin(uint32_t mask = all) {
+    Request peek(Kind k) {
+        std::lock_guard<Lock> guard(lock_);
+        const auto i = static_cast<unsigned>(k);
+        return i < count && (pending_ & bit(k)) ? requests_[i] : Request{};
+    }
+    Batch begin(uint32_t mask = all, Counter expected_epoch = 0) {
         std::lock_guard<Lock> guard(lock_);
         mask &= pending_;
-        if (!epoch_ || active_ || !mask) return {};
+        if (!epoch_ || (expected_epoch && expected_epoch != epoch_) || active_ || !mask) return {};
         const auto ticket = next();
         if (!ticket) return {};
         active_ = ticket;

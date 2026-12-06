@@ -4,17 +4,19 @@
 #include <cstdio>
 #include <cstring>
 #include "esp_rtl_sdr.h"
+#include "rtl_control_mailbox.hpp"
 #define RTL_LOGW(...) ((void)0)
 #define RTL_LOGE(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define pdTRUE 1
 struct esp_rtl_sdr_handle {
     mutable std::mutex metrics_mux;
+    rtl_control::Mailbox<std::mutex> control_mailbox;
     std::atomic<bool> ep0_sideband_busy{false},ctrl_inflight{false},start_inflight{false},stop_inflight{false};
     bool streaming=true,pause_resubmit=false,device_gone=false,iface_claimed=true,destroying=false,uninstall_active=false;
     bool frontend_applied_valid=true,pending_gain=true,pending_gain_mode=true,pending_bias=true,pending_rtl_agc=true,pending_bandwidth=true,bandwidth_applied_valid=true;
     bool bias_kept_across_stop=false,bias_tee_want=false;
-    unsigned live_urbs=2,pending_retune_hz=100,pending_rate_sps=240000,device_caps=0,bandwidth_requested_hz=0,stream_start_ms=1;
+    unsigned live_urbs=2,device_caps=0,bandwidth_requested_hz=0,stream_start_ms=1;
     esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
     esp_err_t last_error=ESP_OK;
     esp_rtl_sdr_config_t cfg{};
@@ -45,6 +47,10 @@ static void emit_after_unlock(esp_rtl_sdr_handle*,esp_rtl_sdr_event_t,const void
 // ACTUAL_STOP_RESET
 #define CHECK(x) do{if(!(x)){std::printf("FAIL %d: %s\n",__LINE__,#x);return 1;}}while(0)
 static void clear(esp_rtl_sdr_handle&h){
+    h.control_mailbox.close();
+    const auto epoch=h.control_mailbox.open();
+    (void)h.control_mailbox.publish(epoch,rtl_control::Kind::Frequency,100);
+    (void)h.control_mailbox.publish(epoch,rtl_control::Kind::Rate,240000);
     h.ep0_sideband_busy=false;h.ctrl_inflight=false;h.start_inflight=false;h.streaming=true;h.pause_resubmit=false;h.device_gone=false;h.iface_claimed=true;
     h.state=ESP_RTL_SDR_STATE_STREAMING;h.live_urbs=2;h.bulk=reinterpret_cast<void*>(3);h.cfg.event_cb=event;
     released=freed=cleaned=ring_reset=stopped=0;drain_ok=true;cleanup_timeout=false;release_result=ESP_OK;now=0;
@@ -53,6 +59,7 @@ int main(){
     esp_rtl_sdr_handle h;
     clear(h);drain_ok=false;
     CHECK(stop_stream_internal(&h,1000,false)==ESP_RTL_SDR_ERR_TIMEOUT && h.state==ESP_RTL_SDR_STATE_FAULT && h.live_urbs==2 && h.iface_claimed && !released && !freed && !ring_reset);
+    CHECK(!h.control_mailbox.pending() && !h.control_mailbox.epoch());
     CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
     clear(h);h.ctrl_inflight=true;
     CHECK(stop_stream_internal(&h,1000,false)==ESP_RTL_SDR_ERR_TIMEOUT && h.iface_claimed && !released && !cleaned && h.state==ESP_RTL_SDR_STATE_FAULT);

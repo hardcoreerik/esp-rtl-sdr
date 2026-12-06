@@ -450,3 +450,6 @@ concurrent queries at 240 kS/s and full supported sample rates in READ,
 CALLBACK and mixed modes, checking monotonic counters within a stream,
 no impossible 64-bit jumps, correct reset behavior, no throughput or
 reception regression, and worker busy/heap/latency against exact baseline.
+### P0 control synchronization research milestone 2
+
+Frequency/rate candidate: revision-specific acknowledgment, stream-generation admission, post-drain snapshot; focused host regressions pass against exact extracted retune worker with mocked hardware. Full host/native builds outstanding; sideband and applied-state races remain. See [implementation evidence](research/P0_CONTROL_SYNCHRONIZATION_IMPLEMENTATION.md). Not hardware-qualified.

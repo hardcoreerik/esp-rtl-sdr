@@ -35,6 +35,7 @@
 
 #if CONFIG_ESP_RTL_SDR_P1
 #include "rtl_ep0_trace.hpp"
+#include "rtl_ep0_program.hpp"
 #endif
 #include "rtl_profile.hpp"
 #include "rtl_progress.hpp"
@@ -388,7 +389,19 @@ struct esp_rtl_sdr_handle {
     int64_t ctrl_callback_us = 0; /* published with ctrl_sem; not hardware completion time */
 #if CONFIG_ESP_RTL_SDR_P1
     rtl_ep0::Trace<96> ep0_trace;
-    bool ep0_trace_enabled = false;
+    std::atomic<bool> ep0_trace_enabled{false};
+    bool ep0_engine_enabled = false; // configured before stream start
+    rtl_ep0::Program ep0_program;
+    rtl_ep0::Cursor ep0_cursor;
+    rtl_ep0_trace_t ep0_attempt{};
+    StaticSemaphore_t ep0_gate_storage{};
+    SemaphoreHandle_t ep0_gate = xSemaphoreCreateMutexStatic(&ep0_gate_storage);
+    std::atomic<bool> ep0_running{false};
+    usb_device_handle_t ep0_device{};
+    uint64_t ep0_epoch{};
+    uint32_t ep0_programs{}, ep0_submissions{}, ep0_waits{};
+    int64_t ep0_wait_return{};
+
     int64_t ep0_cb_entry = 0, ep0_cb_retire = 0;
     uint32_t ep0_sequence = 0;
     uint16_t ep0_operation = 0;
@@ -1143,6 +1156,10 @@ static esp_err_t ctrl_submit(esp_rtl_sdr_handle *h, uint8_t bm, uint8_t bRequest
     return err;
 }
 
+#if CONFIG_ESP_RTL_SDR_P1
+#include "rtl_ep0_dispatch.inc"
+#endif
+
 static uint16_t tuner_i2c_value_for_handle(const esp_rtl_sdr_handle *h)
 {
     if (h == nullptr) {
@@ -1879,6 +1896,13 @@ static esp_err_t run_tune(esp_rtl_sdr_handle *h, uint32_t frequency_hz,
     if (r820t2::profile_uses_band_select(profile) || r820t2::v4l_uses_band_select(profile, frequency_hz)) {
         band = &r820t2::band_for_lo_hz(r820t2::lo_hz(tune_hz, if_offset_hz));
     }
+#if CONFIG_ESP_RTL_SDR_P1
+    const bool program_tune = ep0_eligible(h);
+    rtl_ep0::Program program{};
+    uint32_t projected_known = h->tuner_reg_known;
+    uint8_t projected[32];
+    if (program_tune) std::memcpy(projected,h->tuner_reg_val,sizeof(projected));
+#endif
     uint32_t rec_us[std::size(kRtlFinalTuneTemplate)] = {0};
     int skipped = 0;
     for (size_t i = 0; i < std::size(kRtlFinalTuneTemplate); ++i) {
@@ -1919,6 +1943,21 @@ static esp_err_t run_tune(esp_rtl_sdr_handle *h, uint32_t frequency_hz,
          * length-1 pointer writes and the 0xc0 PLL-lock reads are always
          * run: a read has no cached value and the pointer write is what
          * makes the following read address register 0. */
+#if CONFIG_ESP_RTL_SDR_P1
+        if (program_tune) {
+            const auto mapped = map_tuner_record_for_profile(h,rec);
+            // The template contains repeated writes to the same register. Simulate
+            // their successful prefix locally; publish the shadow only on success.
+            if (mapped.request_type==0x40 && mapped.index==0x0610 && mapped.length==2 && mapped.data[0]<32) {
+                const unsigned reg=mapped.data[0];
+                if ((projected_known & (1u<<reg)) && projected[reg]==mapped.data[1]) continue;
+                projected_known |= 1u<<reg;
+                projected[reg]=mapped.data[1];
+            }
+            if (!program.append(mapped)) return ESP_ERR_INVALID_SIZE;
+            continue;
+        }
+#endif
         if (rec.request_type == 0x40 && rec.length == 2 && rec.data[0] < 32) {
             const uint8_t reg = rec.data[0];
             if ((h->tuner_reg_known & (1u << reg)) != 0 &&
@@ -1935,6 +1974,14 @@ static esp_err_t run_tune(esp_rtl_sdr_handle *h, uint32_t frequency_hz,
             return e;
         }
     }
+#if CONFIG_ESP_RTL_SDR_P1
+    if (program_tune) {
+        const auto result=ep0_execute(h,program);
+        h->tuner_reg_known=result==ESP_OK ? projected_known : 0;
+        if (result==ESP_OK) std::memcpy(h->tuner_reg_val,projected,sizeof(projected));
+        return result;
+    }
+#endif
     {
         /* Per-record timing. run_profile_tune() is 90% of a hot retune
          * (171 of 190 ms) and the retune blanks the stream, so it is paid
@@ -2014,6 +2061,21 @@ static esp_err_t run_profile_tune(esp_rtl_sdr_handle *h, uint32_t frequency_hz,
  */
 static esp_err_t run_records(esp_rtl_sdr_handle *h, const RtlControlRecord *tab, size_t n)
 {
+#if CONFIG_ESP_RTL_SDR_P1
+    if (ep0_eligible(h) && n>=2 && n<=rtl_ep0::Program::capacity) {
+        rtl_ep0::Program program{};
+        for (size_t i=0;i<n;++i) {
+            // Tuner shadow side effects belong to run_record. The tuner template
+            // has its own equivalence path; keep other tuner groups synchronous.
+            if (tab[i].index==0x0610 || !program.append(tab[i])) break;
+        }
+        if (program.count==n) {
+            const auto err=ep0_execute(h,program);
+            if (err!=ESP_OK) h->tuner_reg_known=0;
+            return err;
+        }
+    }
+#endif
     for (size_t i = 0; i < n; ++i) {
         esp_err_t err = run_record(h, tab[i], false);
         if (err != ESP_OK) {
@@ -4199,7 +4261,16 @@ static void client_task_fn(void *arg)
 {
     auto *h = static_cast<esp_rtl_sdr_handle *>(arg);
     while (h->tasks_run) {
+#if CONFIG_ESP_RTL_SDR_P1
+        const auto wait = h->ep0_running ? pdMS_TO_TICKS(1) : pdMS_TO_TICKS(20);
+        usb_host_client_handle_events(h->client, wait);
+        if (h->ep0_running && xSemaphoreTake(h->ep0_gate, 0) == pdTRUE) {
+            if (h->ep0_running) ep0_dispatch(h);
+            xSemaphoreGive(h->ep0_gate);
+        }
+#else
         usb_host_client_handle_events(h->client, pdMS_TO_TICKS(20));
+#endif
         watchdog_poll(h);
         (void)complete_pending_disconnect(h);
         HandleLock admission(h, 0);

@@ -1,0 +1,146 @@
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <iterator>
+#include <mutex>
+#include <vector>
+#include "esp_rtl_sdr.h"
+#include "rtl_ep0_program.hpp"
+#include "rtl_ep0_trace.hpp"
+#include "rtl_control_mailbox.hpp"
+#include "rtl_profile.hpp"
+#include "rtl_tuner.hpp"
+#include "r820t2_band.hpp"
+#include "measured_v4l_frontend.hpp"
+#include "transfers_blog_v4.hpp"
+#define CONFIG_ESP_RTL_SDR_P1 1
+#define ESP_FAIL (-1)
+#define RTL_LOGD(...) ((void)0)
+#define RTL_LOGW(...) ((void)0)
+#define RTL_LOGE(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define pdTRUE 1
+#define pdMS_TO_TICKS(ms) (ms)
+constexpr unsigned portMAX_DELAY=~0u, kQueryLockTicks=50, kCtrlXferBytes=72;
+constexpr unsigned USB_BM_REQUEST_TYPE_DIR_IN=128;
+enum { USB_TRANSFER_STATUS_COMPLETED, USB_TRANSFER_STATUS_STALL, USB_TRANSFER_STATUS_ERROR };
+using TickType_t=unsigned;
+using usb_device_handle_t=void*;
+using StaticSemaphore_t=int;
+using SemaphoreHandle_t=int*;
+static auto xSemaphoreCreateMutexStatic(int *p) {return p;}
+struct usb_setup_packet_t {uint8_t bmRequestType,bRequest; uint16_t wValue,wIndex,wLength;};
+struct usb_transfer_t {
+    void *context{},*device_handle{}; unsigned status{},actual_num_bytes{},num_bytes{},bEndpointAddress{},timeout_ms{};
+    alignas(8) uint8_t data_buffer[72]{};
+    void (*callback)(usb_transfer_t *){};
+};
+struct esp_rtl_sdr_handle {
+    int gate{}, sem{};
+    int *ctrl_sem=&sem, *ctrl_mutex=&gate;
+    void *dev=this,*client=this,*client_task=this;
+    bool streaming=true,retune_busy=true,pause_resubmit=true,device_gone=false,ep_stall_recover=false;
+    bool destroying=false,stop_inflight=false,ctrl_stall=false,tuner_auto_applied=false;
+    std::atomic<bool> ctrl_inflight{false};
+    uint16_t ctrl_data_len{}; int ctrl_status{}; int64_t ctrl_callback_us{};
+    struct { unsigned control_timeout_ms=100; } cfg;
+    usb_transfer_t x{}, *ctrl_xfer=&x;
+    rtl_control::Mailbox<std::mutex> control_mailbox;
+    RtlProfileId profile=RtlProfileId::BlogV4L;
+    uint32_t tuner_reg_known{},last_lo_hz{},last_pll_if_hz{},hf_direct_min_hz{};
+    uint8_t tuner_reg_val[32]{},tuner_reg05_low_bits{},tuner_reg07{};
+    esp_rtl_sdr_gain_mode_t gain_mode=ESP_RTL_SDR_GAIN_MODE_AUTO;
+    std::atomic<int> freq_correction_ppm{0};
+    // PRODUCTION_ENGINE_FIELDS
+};
+static esp_rtl_sdr_handle *current;
+static uint64_t clock_us;
+static int fail_at=-1, submit_fail_at=-1, revoke=0;
+static bool completion=true;
+static std::vector<std::vector<uint8_t>> wire;
+static int64_t esp_timer_get_time(){return ++clock_us;}
+static auto xTaskGetTickCount(){return static_cast<unsigned>(clock_us/1000);}
+static void *xTaskGetCurrentTaskHandle(){return nullptr;}
+static void vTaskDelay(unsigned ticks){clock_us+=ticks*1000;}
+static int usb_host_client_handle_events(void*,unsigned){return 0;}
+static int usb_host_client_unblock(void*){return 0;}
+static void ep0_dispatch(esp_rtl_sdr_handle*);
+static void xSemaphoreGive(int *s){if(s==current->ctrl_sem) ++*s;}
+static void retire(usb_transfer_t *x) {
+    x->status=int(wire.size())==fail_at ? USB_TRANSFER_STATUS_ERROR : USB_TRANSFER_STATUS_COMPLETED;
+    x->actual_num_bytes=x->num_bytes; x->callback(x);
+}
+static int xSemaphoreTake(int *s,unsigned wait) {
+    if(s!=current->ctrl_sem) return pdTRUE;
+    if(wait && current->ep0_running) {
+        unsigned ticks=0;
+        while(current->ep0_running && ticks++<3000) {
+            if(current->ctrl_inflight && completion) {
+                retire(current->ctrl_xfer);
+                if(revoke==1) current->device_gone=true;
+                if(revoke==2) current->control_mailbox.close();
+                if(revoke==3) current->stop_inflight=true;
+                if(revoke==4) current->destroying=true;
+                if(revoke==5) current->ep0_device=nullptr;
+            }
+            ep0_dispatch(current); clock_us+=1000;
+        }
+    }
+    if(*s) { *s=0; return pdTRUE; }
+    return 0;
+}
+static int usb_host_transfer_submit_control(void*,usb_transfer_t *x) {
+    auto *b=x->data_buffer;
+    wire.emplace_back(b,b+((b[0]&128) ? 8 : x->num_bytes));
+    if(int(wire.size())==submit_fail_at) return ESP_FAIL;
+    if(!current->ep0_running && completion) retire(x);
+    return ESP_OK;
+}
+const RtlTunerDriver *rtl_tuner_driver_for_profile(RtlProfileId){return nullptr;}
+#include "rtl_ep0_dispatch.inc"
+// PRODUCTION_FUNCTIONS
+
+int main() {
+    esp_rtl_sdr_handle base,experiment;
+    base.control_mailbox.open(); experiment.control_mailbox.open();
+    experiment.ep0_engine_enabled=true;
+    for(auto profile : {RtlProfileId::BlogV4L,RtlProfileId::BlogV4}) {
+        base.profile=experiment.profile=profile;
+        base.tuner_reg_known=experiment.tuner_reg_known=0;
+        for(unsigned rf : {7100000u,99000000u,99100000u,433920000u,99000000u}) {
+            current=&base; wire.clear(); assert(run_tune(&base,rf)==ESP_OK); auto expected=wire;
+            current=&experiment; wire.clear(); assert(run_tune(&experiment,rf)==ESP_OK);
+            assert(expected==wire && base.tuner_reg_known==experiment.tuner_reg_known);
+            assert(!std::memcmp(base.tuner_reg_val,experiment.tuner_reg_val,32));
+        }
+    }
+    current=&experiment; experiment.tuner_reg_known=0; wire.clear();
+    assert(run_tune(current,99000000)==ESP_OK); unsigned n=wire.size();
+    for(unsigned i=1;i<=n;++i) {
+        wire.clear(); experiment.tuner_reg_known=0; fail_at=i;
+        assert(run_tune(current,99000000)!=ESP_OK && wire.size()==i);
+        assert(!current->tuner_reg_known && !current->ctrl_inflight);
+    }
+    fail_at=-1; submit_fail_at=1; wire.clear();
+    assert(run_tune(current,99000000)!=ESP_OK && !current->ctrl_inflight);
+    submit_fail_at=-1; completion=false; wire.clear();
+    assert(run_tune(current,99000000)==ESP_RTL_SDR_ERR_TIMEOUT && current->ctrl_inflight);
+    assert(run_tune(current,99000000)!=ESP_OK && wire.size()==1);
+    retire(current->ctrl_xfer); completion=true;
+    assert(!current->ctrl_inflight && !current->ep0_running);
+    for(revoke=1;revoke<=5;++revoke) {
+        wire.clear(); assert(run_tune(current,99000000)!=ESP_OK && wire.size()==1);
+        current->device_gone=current->stop_inflight=current->destroying=false;
+        if(!current->control_mailbox.epoch()) current->control_mailbox.open();
+    }
+    revoke=0; wire.clear(); assert(run_tune(current,99000000)==ESP_OK);
+    rtl_ep0::Program group{}; assert(group.append({0x34,0x600,0xc0,1,{}},0x40,0x40));
+    current->x.data_buffer[8]=0; assert(ep0_execute(current,group)==ESP_RTL_SDR_ERR_USB);
+    assert(current->ep0_cursor.result==rtl_ep0::Result::Verify);
+    printf("10 warm/cold tune traces matched; %u failure positions; recovery passed\n",n);
+}

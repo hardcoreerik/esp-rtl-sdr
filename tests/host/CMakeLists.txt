@@ -289,3 +289,13 @@ target_link_libraries(esp_rtl_sdr_retune_drain_tests PRIVATE Threads::Threads)
 
 add_executable(ep0_trace_test test_ep0_trace.cpp)
 add_test(NAME ep0_trace COMMAND ep0_trace_test)
+add_executable(ep0_program_test test_ep0_program.cpp)
+add_test(NAME ep0_program COMMAND ep0_program_test)
+
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ep0_equivalence.cpp.in ../scripts/generate_ep0_equivalence.py ../../src/esp_rtl_sdr.cpp)
+execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate_ep0_equivalence.py
+    ${CMAKE_CURRENT_BINARY_DIR}/ep0_equivalence.cpp COMMAND_ERROR_IS_FATAL ANY)
+add_executable(ep0_equivalence_test ${CMAKE_CURRENT_BINARY_DIR}/ep0_equivalence.cpp ../../src/esp_rtl_sdr_policy.cpp)
+target_include_directories(ep0_equivalence_test PRIVATE stubs ../../include ../../private)
+add_test(NAME ep0_equivalence COMMAND ep0_equivalence_test)

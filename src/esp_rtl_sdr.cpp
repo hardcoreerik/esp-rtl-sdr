@@ -2502,7 +2502,11 @@ static void bulk_cb(usb_transfer_t *xfer)
         }
     } else if (xfer->status != USB_TRANSFER_STATUS_CANCELED &&
                xfer->status != USB_TRANSFER_STATUS_COMPLETED) {
-        RTL_LOGW(h, "bulk status=%d bytes=%d", xfer->status, xfer->actual_num_bytes);
+        RTL_LOGW(h, "bulk status=%d bytes=%d live_urbs=%u pause=%d gone=%d",
+                 xfer->status, xfer->actual_num_bytes,
+                 static_cast<unsigned>(h->live_urbs.load()),
+                 static_cast<int>(static_cast<bool>(h->pause_resubmit)),
+                 static_cast<int>(static_cast<bool>(h->device_gone)));
     }
 
     bulk_resubmit_or_retire(h, xfer);
@@ -2931,12 +2935,13 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h, uint64_t expected_e
 
     const uint32_t grace_ms = h->cfg.retune_drain_grace_ms ? h->cfg.retune_drain_grace_ms : 800;
     if (!bulk_pause_and_drain(h, grace_ms)) {
-        // Recovery owns the endpoint next. The delivery task will apply the queued revision.
-        const bool deferred = h->ep_stall_recover && h->streaming && !h->device_gone &&
-            h->control_mailbox.epoch() == expected_epoch;
+        // Detach/stop/epoch-close reports NOT_STREAMING; recovery keeps the queued revision for delivery_task_fn.
+        const bool gone = !h->streaming || h->device_gone || h->destroying ||
+            h->control_mailbox.epoch() != expected_epoch;
+        const bool deferred = !gone && h->ep_stall_recover;
         h->retune_busy = false;
         h->ep0_sideband_busy = false;
-        return deferred ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT;
+        return gone ? ESP_RTL_SDR_ERR_NOT_STREAMING : (deferred ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT);
     }
 
     if (!h->streaming || h->device_gone) {
@@ -3390,14 +3395,10 @@ static void delivery_task_fn(void *arg)
 
         if (h->filled_q == nullptr) {
             // READ still needs this task for queued hardware controls/recovery.
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
         IqSlot *slot = nullptr;
-        if (h->filled_q == nullptr) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
         if (xQueueReceive(h->filled_q, &slot, pdMS_TO_TICKS(50)) != pdTRUE || slot == nullptr) {
             continue;
         }
@@ -4014,6 +4015,8 @@ static void client_event_cb(const usb_host_client_event_msg_t *event, void *arg)
             acquisition_interrupt(h, ESP_RTL_SDR_ACQ_DISCONNECTED);
         }
         portEXIT_CRITICAL(&h->attachment_mux);
+        RTL_LOGW(h, "usb dev_gone active=%d addr=%u", static_cast<int>(active),
+                 static_cast<unsigned>(h->open_addr));
         if (active && session_lock()) {
             s_usb_session.gone_events++;
             session_unlock();
@@ -6881,7 +6884,7 @@ static esp_err_t apply_pending_sideband_ep0(esp_rtl_sdr_handle *h)
         return ESP_RTL_SDR_ERR_NOT_STREAMING;
     }
     if (h->retune_busy) { h->ep0_sideband_busy = false; return ESP_OK; }
-    if (h->ep_stall_recover) { h->ep0_sideband_busy = false; return ESP_RTL_SDR_ERR_USB; }
+    if (h->ep_stall_recover) { h->ep0_sideband_busy = false; return ESP_OK; }
 
     // Retune priority and sideband snapshot are one metadata transaction.
     const auto batch = h->control_mailbox.begin(kSidebandControlMask, epoch, kRetuneControlMask);
@@ -6892,8 +6895,11 @@ static esp_err_t apply_pending_sideband_ep0(esp_rtl_sdr_handle *h)
     if (!bulk_pause_and_drain(h)) {
         // No flag restoration: only unconsumed, unsuperseded revisions survive.
         (void)h->control_mailbox.finish(batch, 0);
+        const bool gone = !h->streaming || h->device_gone || h->destroying ||
+            h->control_mailbox.epoch() != epoch;
+        const bool deferred = !gone && h->ep_stall_recover;
         h->ep0_sideband_busy = false;
-        return ESP_RTL_SDR_ERR_TIMEOUT;
+        return gone ? ESP_RTL_SDR_ERR_NOT_STREAMING : (deferred ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT);
     }
     if (!h->streaming || h->device_gone || h->control_mailbox.epoch() != epoch) {
         (void)h->control_mailbox.finish(batch, 0);

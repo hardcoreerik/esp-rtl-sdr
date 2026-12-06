@@ -173,5 +173,21 @@ int main(){
     // Applied ON without an OFF request retains the existing public stop policy.
     esp_rtl_sdr_handle retained;CHECK(retained.control_mailbox.open());retained.bias_tee_want=true;
     CHECK(stop_stream_internal(&retained,1000,true)==ESP_OK && retained.bias_kept_across_stop && cleanup_kept_bias && cleanups==3);
+    // Sideband deferred across endpoint recovery (pre-drain and mid-drain) and detach during failed drain.
+    esp_rtl_sdr_handle rec;CHECK(rec.control_mailbox.open());
+    publish(&rec,A,1);rec.ep_stall_recover=true;
+    const auto rec_rev=rec.control_mailbox.latest(A).revision;
+    CHECK(apply_pending_sideband_ep0(&rec)==ESP_OK && !rec.ep0_sideband_busy && !rec.rtl_agc_want);
+    CHECK(rec.control_mailbox.latest(A).revision==rec_rev);
+    rec.ep_stall_recover=false;drain_ok=false;
+    drain_hook=[](esp_rtl_sdr_handle*x){x->ep_stall_recover=true;};
+    CHECK(apply_pending_sideband_ep0(&rec)==ESP_OK && !rec.ep0_sideband_busy && !rec.rtl_agc_want);
+    CHECK(rec.control_mailbox.latest(A).revision==rec_rev);
+    drain_hook=nullptr;drain_ok=true;rec.ep_stall_recover=false;
+    CHECK(apply_pending_sideband_ep0(&rec)==ESP_OK && rec.rtl_agc_want && !rec.control_mailbox.pending());
+    publish(&rec,A,0);drain_ok=false;
+    drain_hook=[](esp_rtl_sdr_handle*x){x->device_gone=true;};
+    CHECK(apply_pending_sideband_ep0(&rec)==ESP_RTL_SDR_ERR_NOT_STREAMING && !rec.ep0_sideband_busy && rec.rtl_agc_want);
+    drain_hook=nullptr;drain_ok=true;
     std::printf("sideband and stop actual workers PASS drains=%d tunes=%d rates=%d resumes=%d gains=%d autos=%d biases=%d agcs=%d widths=%d failed_epochs=%d\n",drains,tunes,rates,resumes,gains,autos,biases,agcs,widths,failed_epochs);
 }

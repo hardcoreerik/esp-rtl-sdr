@@ -175,5 +175,12 @@ int main(){
     CHECK(apply_pending_retune(&uncertain,ue)==ESP_RTL_SDR_ERR_USB && !uncertain.control_configuration_certain);
     publish(&uncertain,R,960000);
     CHECK(apply_pending_retune(&uncertain,ue)==ESP_OK && uncertain.rate_configuration_certain && uncertain.control_configuration_certain);
+    // Detach while drain_ok=false must report NOT_STREAMING (not TIMEOUT) and clear busy flags.
+    esp_rtl_sdr_handle gone_drain;const auto ge=gone_drain.control_mailbox.open();
+    publish(&gone_drain,F,860);drain_ok=false;
+    drain_hook=[](esp_rtl_sdr_handle*x){x->device_gone=true;};
+    CHECK(apply_pending_retune(&gone_drain,ge)==ESP_RTL_SDR_ERR_NOT_STREAMING);
+    CHECK(!gone_drain.retune_busy && !gone_drain.ep0_sideband_busy && gone_drain.control_mailbox.peek(F).value==860);
+    drain_hook=nullptr;drain_ok=true;
     std::printf("actual retune worker: drains=%d tunes=%d rates=%d resumes=%d epochs=%d failed_epochs=%d events=%d PASS\n",drains,tunes,rates,resumes,epochs,failed_epochs,events);
 }

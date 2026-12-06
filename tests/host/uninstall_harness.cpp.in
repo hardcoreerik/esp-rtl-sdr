@@ -1,3 +1,6 @@
+#include "reentrancy.hpp"
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) ((void)0)
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -34,8 +37,8 @@ struct esp_rtl_sdr_handle {
     unsigned magic = kHandleMagic;
     void *lock = reinterpret_cast<void *>(1);
     bool destroying = false, uninstall_active = false, tasks_run = true, client_registered = true;
-    unsigned in_callback_depth = 0;
-    TaskHandle_t callback_task = nullptr, client_task = nullptr, delivery_task = nullptr;
+    int callback_mux=0; RtlCallbackRegistry callbacks;
+    TaskHandle_t client_task = nullptr, delivery_task = nullptr;
     unsigned worker_task_count = 2, live_urbs = 0;
     std::atomic<unsigned> workers_exited{0};
     std::atomic<bool> ctrl_inflight{false}, start_inflight{false},stop_inflight{false};
@@ -61,7 +64,6 @@ static void vTaskDelay(int) {
     if (active && !active->tasks_run && !stall_workers) active->workers_exited = active->worker_task_count;
 }
 static TaskHandle_t xTaskGetCurrentTaskHandle() { return reinterpret_cast<void *>(3); }
-static bool esp_rtl_sdr_caller_is_event_callback(unsigned depth, TaskHandle_t cb, TaskHandle_t me) { return depth && cb == me; }
 static void set_error_unlocked(esp_rtl_sdr_handle *h, int err) { h->last_error = err; }
 static void usb_fault_guard_disarm() {}
 static int stop_stream_internal(esp_rtl_sdr_handle *, int) { return stop_result; }
@@ -127,9 +129,12 @@ int main() {
     release_result = ESP_OK;
     CHECK(esp_rtl_sdr_uninstall(h) == ESP_OK && destroyed == 1 && deregistered == 1);
     CHECK(esp_rtl_sdr_uninstall(nullptr) == ESP_OK);
-    h = reset(); h->in_callback_depth = 1; h->callback_task = xTaskGetCurrentTaskHandle();
+    h = reset(); RtlCallbackRegistry::Frame frame{xTaskGetCurrentTaskHandle()}; h->callbacks.enter(frame);
     CHECK(esp_rtl_sdr_uninstall(h) == ESP_RTL_SDR_ERR_REENTRANT && !h->destroying);
-    h->in_callback_depth = 0;
+    h->callbacks.leave(frame);
+    RtlCallbackRegistry::Frame other{reinterpret_cast<void*>(7)}; h->callbacks.enter(other);
+    CHECK(esp_rtl_sdr_uninstall(h) == ESP_RTL_SDR_ERR_BUSY && !h->destroying && !destroyed);
+    h->callbacks.leave(other);
     CHECK(esp_rtl_sdr_uninstall(h) == ESP_OK);
     // A bias left ON by stop() is cut at uninstall; a dongle without bias, or a handle that kept none, is not touched.
     h = reset(); h->dev = reinterpret_cast<void *>(5); h->device_caps = ESP_RTL_SDR_CAP_BIAS_TEE;

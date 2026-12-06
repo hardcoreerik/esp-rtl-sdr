@@ -292,3 +292,7 @@ guarantee or RF-validity guarantee is implied.
 ### Temporary identification ownership
 
 Discovery-only identification reserves the USB address until its SDK handle closes. A known detached probe or probe with outstanding EP0 ownership cannot be promoted. A deferred close retains its claim. Discovery can temporarily omit a contended address; applications must tolerate asynchronous detach after READY.
+
+### Concurrent event callback ownership
+
+Callbacks may overlap on different tasks; application callback state must be synchronized. The driver tracks each invocation separately. Uninstall from a callback returns REENTRANT; another task receives BUSY while any callback is active, without starting destruction. Events are suppressed once destruction begins. Stop/quiesce consumers before uninstall, and externally serialize raw-handle lifetime. Callbacks must return normally; do not delete the invoking task or unwind across the C API.

@@ -1923,3 +1923,7 @@ Recompile consumers of the unreleased progress struct at this revision:
 struct_size must match exactly. Existing pre-progress public types remain
 unchanged. The byte-associated metadata API remains the authority for
 epoch, tuning generation, and per-consumer loss and guard classification.
+
+### Callback admission during uninstall
+
+An uninstall attempt from an event callback returns ERR_REENTRANT. An external attempt while another callback is active returns ERR_BUSY without beginning teardown; retry after stopping/quiescing callbacks. No new events are dispatched after destruction begins. This is not a raw-handle lifetime guarantee; see API.md.

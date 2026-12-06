@@ -344,9 +344,8 @@ struct esp_rtl_sdr_handle {
     uint32_t frequency_hz = 0;
     uint32_t sample_rate_sps = 0;
     uint32_t stream_start_ms = 0;
-    uint32_t in_callback_depth = 0;
-    /** Task currently inside emit_after_unlock; null if depth == 0. */
-    TaskHandle_t callback_task = nullptr;
+    mutable portMUX_TYPE callback_mux = portMUX_INITIALIZER_UNLOCKED;
+    RtlCallbackRegistry callbacks;
     std::atomic<bool> destroying{false};
 
     bool owns_host = false;
@@ -617,15 +616,12 @@ static void set_error_unlocked(esp_rtl_sdr_handle *h, esp_err_t err)
 
 static esp_err_t check_not_reentrant(const esp_rtl_sdr_handle *h)
 {
-    if (h == nullptr) {
-        return ESP_OK;
-    }
-    const uint32_t depth = __atomic_load_n(&h->in_callback_depth, __ATOMIC_SEQ_CST);
-    const TaskHandle_t cb = __atomic_load_n(&h->callback_task, __ATOMIC_SEQ_CST);
-    if (esp_rtl_sdr_caller_is_event_callback(depth, cb, xTaskGetCurrentTaskHandle())) {
-        return ESP_RTL_SDR_ERR_REENTRANT;
-    }
-    return ESP_OK;
+    if (!h) return ESP_OK;
+    const auto self = xTaskGetCurrentTaskHandle();
+    portENTER_CRITICAL(&h->callback_mux);
+    const bool inside = h->callbacks.contains(self);
+    portEXIT_CRITICAL(&h->callback_mux);
+    return inside ? ESP_RTL_SDR_ERR_REENTRANT : ESP_OK;
 }
 
 static uint32_t now_ms(void)
@@ -634,33 +630,26 @@ static uint32_t now_ms(void)
 }
 
 
-/**
- * Invoke app callback without holding the API mutex.
- * Depth + callback_task are atomic so another task can call setters while
- * we emit; only the callback task itself is ERR_REENTRANT.
- */
+/** Invoke app callback outside all driver locks. The caller must own
+ * handle lifetime until dispatch returns (worker join or external API owner).
+ * Shutdown and callback admission use the same short critical section. */
 static void emit_after_unlock(esp_rtl_sdr_handle *h,
                               esp_rtl_sdr_event_t ev,
                               const void *payload,
                               esp_rtl_sdr_event_cb_t cb,
                               void *ctx)
 {
-    if (cb == nullptr || h == nullptr) {
-        return;
-    }
-    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
-    if (handle_live(h)) {
-        __atomic_store_n(&h->callback_task, self, __ATOMIC_SEQ_CST);
-        __atomic_add_fetch(&h->in_callback_depth, 1u, __ATOMIC_SEQ_CST);
-    }
+    if (!cb || !h) return;
+    RtlCallbackRegistry::Frame frame{xTaskGetCurrentTaskHandle()};
+    portENTER_CRITICAL(&h->callback_mux);
+    const bool admitted = !h->destroying;
+    if (admitted) h->callbacks.enter(frame);
+    portEXIT_CRITICAL(&h->callback_mux);
+    if (!admitted) return;
     cb(ev, payload, ctx);
-    if (handle_live(h)) {
-        const uint32_t d = __atomic_sub_fetch(&h->in_callback_depth, 1u, __ATOMIC_SEQ_CST);
-        if (d == 0) {
-            __atomic_store_n(&h->callback_task, static_cast<TaskHandle_t>(nullptr),
-                             __ATOMIC_SEQ_CST);
-        }
-    }
+    portENTER_CRITICAL(&h->callback_mux);
+    h->callbacks.leave(frame);
+    portEXIT_CRITICAL(&h->callback_mux);
 }
 
 static void worker_task_exit(esp_rtl_sdr_handle *h)
@@ -4308,15 +4297,19 @@ esp_err_t esp_rtl_sdr_uninstall(esp_rtl_sdr_handle_t handle)
         if (!lk.ok()) {
             return ESP_RTL_SDR_ERR_TIMEOUT;
         }
-        if (handle->uninstall_active || handle->start_inflight.load(std::memory_order_acquire) || handle->stop_inflight.load(std::memory_order_acquire))
-            return ESP_RTL_SDR_ERR_BUSY;
-        const uint32_t depth = __atomic_load_n(&handle->in_callback_depth, __ATOMIC_SEQ_CST);
-        const TaskHandle_t cb = __atomic_load_n(&handle->callback_task, __ATOMIC_SEQ_CST);
-        if (esp_rtl_sdr_caller_is_event_callback(depth, cb, xTaskGetCurrentTaskHandle())) {
-            return ESP_RTL_SDR_ERR_REENTRANT;
+        const auto self = xTaskGetCurrentTaskHandle();
+        portENTER_CRITICAL(&handle->callback_mux);
+        const bool reentrant = handle->callbacks.contains(self);
+        const bool busy = !handle->callbacks.empty() || handle->uninstall_active ||
+            handle->start_inflight.load(std::memory_order_acquire) ||
+            handle->stop_inflight.load(std::memory_order_acquire);
+        if (!reentrant && !busy) {
+            handle->uninstall_active = true;
+            handle->destroying = true;
         }
-        handle->uninstall_active = true;
-        handle->destroying = true;
+        portEXIT_CRITICAL(&handle->callback_mux);
+        if (reentrant) return ESP_RTL_SDR_ERR_REENTRANT;
+        if (busy) return ESP_RTL_SDR_ERR_BUSY;
     }
 
     auto retain = [&](esp_err_t err) {
@@ -5213,12 +5206,7 @@ esp_err_t esp_rtl_sdr_retune_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_
             return ESP_RTL_SDR_ERR_BAD_FREQ;
         }
         handle->pending_retune_hz = q;
-        {
-            const uint32_t depth = __atomic_load_n(&handle->in_callback_depth, __ATOMIC_SEQ_CST);
-            const TaskHandle_t cb = __atomic_load_n(&handle->callback_task, __ATOMIC_SEQ_CST);
-            from_callback =
-                esp_rtl_sdr_caller_is_event_callback(depth, cb, xTaskGetCurrentTaskHandle());
-        }
+        from_callback = check_not_reentrant(handle) == ESP_RTL_SDR_ERR_REENTRANT;
         set_error_unlocked(handle, ESP_OK);
     }
 
@@ -5405,12 +5393,7 @@ esp_err_t esp_rtl_sdr_set_sample_rate_live(esp_rtl_sdr_handle_t handle, uint32_t
             return ESP_OK;   /* already at this rate: nothing to do, no blanking */
         }
         handle->pending_rate_sps = exact;
-        {
-            const uint32_t depth = __atomic_load_n(&handle->in_callback_depth, __ATOMIC_SEQ_CST);
-            const TaskHandle_t cb = __atomic_load_n(&handle->callback_task, __ATOMIC_SEQ_CST);
-            from_callback =
-                esp_rtl_sdr_caller_is_event_callback(depth, cb, xTaskGetCurrentTaskHandle());
-        }
+        from_callback = check_not_reentrant(handle) == ESP_RTL_SDR_ERR_REENTRANT;
         set_error_unlocked(handle, ESP_OK);
     }
     if (from_callback) {

@@ -332,3 +332,55 @@ descriptor-only and invasive tuner-probe paths, unplug during bind,
 replug and rebind, two receivers contending for an address, and failed
 close/retry; no false ready for a known detached temporary attachment,
 no lost claim, no double release or HCD assertion.
+
+## P0.4 milestone B: overlapping callback ownership (2026-12-05)
+
+The prior global callback task and depth did not identify concurrent
+emitters. A real host two-thread interleaving of extracted production
+emit_after_unlock/check_not_reentrant reproduced the failure before the
+fix (build/p0-callback-red.log): the first callback was incorrectly
+treated as an ordinary caller while a second callback was active.
+
+Replace the single owner with an intrusive stack-frame registry under a
+short per-handle SMP critical section. Each invocation registers its own
+frame and removes only that frame, including nested invocations and
+non-LIFO returns across tasks. Retune/live-rate async classification
+uses the same per-task guard. No lock across user code, no heap or
+fixed slot limit. All registry operations are under callback_mux.
+Uninstall atomically checks membership/emptiness and closes admission
+under that mux while holding the API lock. Reentrant uninstall returns
+REENTRANT, other active callbacks return BUSY without entering destruction;
+new events are suppressed after destruction begins, including internal
+stop events. Worker join remains required. Lock order API -> callback mux;
+never acquire API while holding callback mux. Callback must return
+normally; do not delete its task, longjmp or throw across the C API.
+
+This protects admitted callbacks, not arbitrary raw-handle lifetime:
+external owner must quiesce other API calls before uninstall, including
+calls between API unlock and dispatch. Application callbacks may overlap;
+their own state must be thread-safe. No serialization of user callback
+execution, no new public API. Prefer stopping and quiescing consumers
+before uninstall to avoid BUSY retries.
+
+Host 29/29 suites, 10 actual callback checks with two host threads,
+nested emission, unrelated task allowed, and destruction suppression;
+27 actual uninstall checks including foreign active callback rejection.
+Initial green build required adding the private include path to the
+existing uninstall fixture; full suite then passed. Native ESP-IDF 5.5.4
+benchmark app 0x61930 (399664 bytes, 62% free), +32 bytes vs 8a7e864.
+Physical stack/critical-section overhead unmeasured. No physical access.
+Logs build/p0-callback-red.log, build/p0-callback-host-build.log,
+build/p0-callback-host-tests.log, build/p0-callback-idf.log.
+
+Reproduce from checkout:
+```powershell
+cmake -S tests/host -B build/host-vs -G "Visual Studio 17 2022"
+cmake --build build/host-vs --config Debug --parallel 4
+ctest --test-dir build/host-vs -C Debug --output-on-failure | Tee-Object build/p0-callback-host-tests.log
+& build/host-vs/Debug/esp_rtl_sdr_callback_ownership_tests.exe
+& build/host-vs/Debug/esp_rtl_sdr_actual_uninstall_tests.exe
+```
+Gemini: after explicit integration, exercise IQ/health callback overlap
+with retune/rate event callbacks, reentrant lifecycle rejection, ordinary
+app query/control, stop and uninstall retry, no deadlock or post-shutdown
+callback. Physical scheduling and latency must be measured separately.

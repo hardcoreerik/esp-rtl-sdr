@@ -1,3 +1,4 @@
+#include "rtl_metrics_guard.hpp"
 #include "rtl_control_mailbox.hpp"
 #include <atomic>
 #include <cstdio>
@@ -16,10 +17,12 @@ struct esp_rtl_sdr_retune_timing_t { int64_t apply_started_us{},transfers_draine
 struct MeasuredTunerBandwidthPlan {};
 enum class RtlProfileId { Other, E4000 };
 struct esp_rtl_sdr_handle {
+    std::mutex metrics_mux;
     rtl_control::Mailbox<std::mutex> control_mailbox;
     std::atomic<bool> streaming{true},device_gone{false},ep0_sideband_busy{false},ep_stall_recover{false},retune_busy{false};
     int state=0;
-    uint32_t frequency_hz=100,sample_rate_sps=240000,preferred_frequency_hz=100,preferred_sample_rate_sps=240000,requested_sample_rate_sps=240000,e4000_rate_sps=0,bandwidth_requested_hz=0;
+    std::atomic<uint32_t> frequency_hz{100},sample_rate_sps{240000};
+    uint32_t preferred_frequency_hz=100,preferred_sample_rate_sps=240000,requested_sample_rate_sps=240000,e4000_rate_sps=0,bandwidth_requested_hz=0;
     bool frontend_applied_valid=true,bandwidth_applied_valid=false,pending_bandwidth=false,pending_gain=false,pending_gain_mode=false;
     RtlProfileId profile=RtlProfileId::Other;
     struct { uint32_t frequency_hz{}, sample_rate_sps{}; } metrics;

@@ -1,3 +1,4 @@
+#include "rtl_metrics_guard.hpp"
 #include "rtl_control_mailbox.hpp"
 #include <atomic>
 #include <cstdio>
@@ -19,6 +20,7 @@ struct esp_rtl_sdr_retune_timing_t { int64_t apply_started_us{},transfers_draine
 struct MeasuredTunerBandwidthPlan {};
 enum class RtlProfileId { Other,E4000 };
 struct esp_rtl_sdr_handle {
+    std::mutex metrics_mux;
     Mailbox<std::mutex> control_mailbox;
     std::atomic<bool> streaming{true},device_gone{false},ep0_sideband_busy{false},ep_stall_recover{false},retune_busy{false};
     int state=0,last_error=0;
@@ -26,7 +28,8 @@ struct esp_rtl_sdr_handle {
     std::atomic<bool> ctrl_inflight{false};
     uint32_t live_urbs=3,stream_start_ms=100,device_caps=ESP_RTL_SDR_CAP_BIAS_TEE;
     void *bulk_done_sem=nullptr,*dev=this,*client=this;
-    uint32_t frequency_hz=100,sample_rate_sps=2400000,preferred_frequency_hz=100,preferred_sample_rate_sps=2400000,requested_sample_rate_sps=2400000,e4000_rate_sps=0,bandwidth_requested_hz=0;
+    std::atomic<uint32_t> frequency_hz{100},sample_rate_sps{2400000};
+    uint32_t preferred_frequency_hz=100,preferred_sample_rate_sps=2400000,requested_sample_rate_sps=2400000,e4000_rate_sps=0,bandwidth_requested_hz=0;
     bool frontend_applied_valid=true,bandwidth_applied_valid=false,bias_tee_want=false,rtl_agc_want=false,tuner_auto_applied=false;
     int gain_tenth_db=0;
     esp_rtl_sdr_gain_mode_t gain_mode=ESP_RTL_SDR_GAIN_MODE_MANUAL;

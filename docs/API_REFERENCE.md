@@ -1954,4 +1954,32 @@ The install and stream configuration validators inspect delivery mode and preset
 `rtl_p1_stats` and `rtl_p1_trace` (bounded diagnostics). These are not part
 of the stable driver ABI. For eligibility, stale-plan handling and the
 difference between accepted and applied controls, see
-[prepared plans](research/P1_PREPARED_RETUNE_PLANS.md).
+[prepared plans](research/P1_PREPARED_RETUNE_PLANS.md). `SYNC` remains the
+default executor; `PROGRAM` is opt-in. See the [P1 qualification report](research/P1_TAB5_QUALIFICATION_2026-12-06.md)
+for the integrated Tab5 result and limits.
+
+`rtl_p1_stats_t` contains `attempts`, `kept`, `programs`, `submissions`,
+`waits`, `plan_hits`, `plans_bytes`, `handle_bytes`, `sequence`, `completed`,
+`result` and `waiter_us`. `rtl_ep0_trace_t` contains monotonic host timestamps
+(`prepare`, `submit`, `submitted`, `callback`, `retire`, `dispatch`), sequence,
+result/USB status, control `value`/`index`/`length`/`operation`, request type,
+request, attempt and up to eight payload bytes. A zero timestamp means that
+stage was not observed; these are host observations, not USB-wire or RF
+timestamps. Trace storage is bounded, so an old ordinal may return
+`ESP_ERR_NOT_FOUND`.
+
+Each function returns `esp_err_t` and takes an `esp_rtl_sdr_handle_t` as its first argument.
+
+| Function and arguments | When to use it | Observable result |
+|---|---|---|
+| `rtl_p1_configure(h, bool engine, bool trace)` | IDLE, before start. Set the flags independently. | Enables grouped dispatch and/or bounded tracing on this handle. |
+| `rtl_p1_prepare(h, unsigned slot, uint32_t rf_hz)` | STREAMING on an eligible V4/V4L. Use slot 0 or 1. The 2.4 and 2.56 MS/s measured-bandwidth paths are excluded. | Normalizes RF and saves PLL calculations bound to this attachment, stream and configuration. |
+| `rtl_p1_execute(h, unsigned slot)` | Submit a frequency through the mailbox. Re-prepare after invalidation. | A stale slot returns `ESP_ERR_INVALID_STATE`. Confirm application with acquisition generation, frequency and RF evidence. |
+| `rtl_p1_stats(h, rtl_p1_stats_t *out, bool clear)` | Read between control windows; retry a busy snapshot. | Returns pre-clear values. Clearing resets the trace ring and program/submission/wait/hit counters. `attempts` counts recorded trace attempts and can be zero during quiet execution. |
+| `rtl_p1_trace(h, uint64_t ordinal, rtl_ep0_trace_t *out)` | After enabling trace, enumerate `[attempts - kept, attempts)` from a snapshot. | Copies one record. Evicted or out-of-range ordinals return `ESP_ERR_NOT_FOUND`. Clearing the ring restarts ordinals. |
+
+Call order is `rtl_p1_configure` while IDLE, normal start, optional
+`rtl_p1_prepare` while STREAMING, then `rtl_p1_execute`; `rtl_p1_stats` and
+`rtl_p1_trace` are diagnostic reads. Only two handle-owned plan slots exist.
+Prepared plans are restricted to supported Blog V4/V4L conditions and become
+invalid when their captured epoch/configuration is no longer current.

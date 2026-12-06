@@ -321,4 +321,42 @@ Configuration validators reject invalid delivery-mode and preset representations
 The optional P1 functions are benchmark-only and available when
 `CONFIG_ESP_RTL_SDR_P1` is enabled. They do not change existing public driver
 defaults or the control mailbox contract. See [P1 optimization](EP0_OPTIMIZATION.md)
-for scope, firmware instructions and qualification status.
+for scope, firmware instructions and qualification status. `SYNC` remains the
+default executor and `PROGRAM` is opt-in; the measured headless latency effect
+and full-firmware catch limits are recorded in the [P1 qualification report](research/P1_TAB5_QUALIFICATION_2026-12-06.md).
+
+The public header is `esp_rtl_sdr_p1.h`:
+
+```c
+/* Include esp_rtl_sdr.h and esp_rtl_sdr_p1.h; sdr is an installed handle. */
+rtl_p1_stats_t stats;
+rtl_ep0_trace_t trace;
+
+/* IDLE, before start; enable PROGRAM and bounded trace capture. */
+ESP_ERROR_CHECK(rtl_p1_configure(sdr, true, true));
+ESP_ERROR_CHECK(esp_rtl_sdr_start_hz(sdr, 453000000, 240000));
+
+/* STREAMING, Blog V4/V4L only; at most slots 0 and 1. */
+ESP_ERROR_CHECK(rtl_p1_prepare(sdr, 0, 453000000));
+ESP_ERROR_CHECK(rtl_p1_execute(sdr, 0));
+ESP_ERROR_CHECK(rtl_p1_stats(sdr, &stats, false)); /* false keeps counters */
+if (stats.attempts != 0) {
+    (void)rtl_p1_trace(sdr, stats.attempts - 1, &trace);
+}
+```
+
+`rtl_p1_configure(handle, engine, trace)` is idle-only and enables PROGRAM
+dispatch and/or bounded tracing. `rtl_p1_prepare(handle, slot, rf_hz)` normalizes
+supported V4/V4L frequencies when streaming configuration is
+certain; it captures the current epoch/configuration and invalidates on a
+changed stream state. `rtl_p1_execute(handle, slot)` publishes the prepared
+frequency; it returns `ESP_OK` when queued or applied, not proof of RF lock.
+`rtl_p1_stats(handle, out, clear)` returns the snapshot before any clear and
+reports attempts, kept records, programs,
+submissions, waits, plan hits, storage sizes, sequence/completion/result and
+waiter time; `clear=true` then resets the selected live counters and bounded
+trace ring. This API clear is distinct from benchmark serial `CLEAR`, which
+only clears the benchmark's saved output snapshot. The
+`rtl_p1_trace` ordinal is a total trace ordinal; only retained bounded entries
+are readable and an evicted ordinal returns `ESP_ERR_NOT_FOUND`. See the [function reference](API_REFERENCE.md#p1-opt-in-benchmark-functions) for arguments and state requirements. See the [scanner call review](research/P1_SCANNER_CALL_REVIEW.md)
+for the separate full-firmware interpretation of catch results.

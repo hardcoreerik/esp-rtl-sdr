@@ -44,7 +44,20 @@ idf.py -C examples/p4_retune_benchmark -B <new-p1-build> -DIDF_TARGET=esp32p4 -D
 
 For the compiled-out control, use a separate config with `# CONFIG_ESP_RTL_SDR_P1 is not set` and a different build directory. For runtime A/B use the same P1 image in both modes. Compare `BENCH EP0` counters, free/min internal memory and image sizes separately. Target task stack high-water marks and CPU utilization still require device evidence.
 
-## Later physical qualification (not performed)
+## Physical qualification record
+
+Integrated revision `8f7f376262a43ce0c4c76209c1eb8fca2c313cf4` was qualified on
+the stated Tab5/V4L conducted fixture. The full evidence, exact build hashes
+and controls are in the [P1 Tab5 qualification report](P1_TAB5_QUALIFICATION_2026-12-06.md).
+The bounded result was a small headless improvement (`PROGRAM` versus `SYNC`:
+`-0.948 ms` median `metadata_us`, `-0.873 ms` same-block `guarded_rf_us`), with
+prepared plans neutral within boot jitter. Full OrcSDR identified catches were
+equal at `11/40`; both modes had zero USB errors or ring drops. The report also
+records that the secondary PROGRAM mix/real-capture/silent-false-lock sweep was
+not run. These results are not a general RF or scanner-catch claim.
+
+The following plan is retained as the qualification procedure and scope record;
+it is not a statement that these steps remain unperformed.
 
 Only after hardware-owner approval, use the same Tab5, receiver, gain, sample rate, buffer geometry, guard, IF/RF witness, image and environment for paired runs. Start with Blog V4L, 240 kS/s and four 4096-byte buffers. Reset only the dedicated board between runs. Record image hash, SDK, board/dongle, firmware/config identity and raw timestamped transcript. The [serial guide](../../examples/p4_retune_benchmark/README.md#p1-executor-comparison) includes all experimental commands.
 

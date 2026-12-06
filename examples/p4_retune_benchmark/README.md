@@ -87,6 +87,32 @@ CLEAR
 ```
 
 `PREPARE OFF` disables the prepared pair before RUN. `PREPARE` queues the pair;
-actual plan creation occurs after the receiver starts. `COUNTERS` shows the
+actual plan creation occurs after the receiver starts. A matching `RUN` uses
+the prepared slots (and can include tone offsets for the RF witness); use
+`EXECUTE` for the prepared pair without tone offsets. `COUNTERS` shows the
 last retained result, and `CLEAR` clears that saved snapshot, not a live stream.
 See the [P1 qualification handoff](../../docs/research/P1_EP0_EXECUTION_IMPLEMENTATION.md).
+
+The headless serial controls are accepted before `RUN` (or `EXECUTE`) in this
+order: select `EP0 SYNC` or `EP0 PROGRAM`, select `DIAG ON` or `DIAG OFF`, then
+optionally queue `PREPARE freqA freqB` (PROGRAM only). `PREPARE OFF` disables
+the pair. `EXECUTE rate bytes count hops` runs the prepared pair and is valid
+only after `PREPARE`; `COUNTERS` prints the retained `BENCH EP0` telemetry and
+`CLEAR` clears that saved snapshot. With no prepared pair, `RUN` performs the
+normal alternating run. `DIAG ON` additionally exposes bounded `rtl_ep0_trace_t`
+records; use `DIAG OFF` for timing comparisons because logging perturbs timing.
+The counter line is:
+`attempts kept programs submissions waits plan_hits plans_bytes handle_bytes
+seq completed result waiter_us`. With diagnostics enabled, each retained
+`BENCH OP` line also reports setup fields, payload, stage timestamps, USB status
+and result.
+
+These commands configure the standalone benchmark only. OrcSDR's full-UI lab
+selector, `RTL_DV ACQ EP0 SYNC|PROGRAM`, is a separate application control; it
+is not a driver API or a replacement for the benchmark command ordering. The
+qualification report records its reboot/status behavior separately.
+
+For the qualified conducted fixture, the calibrated offsets were `49835` and
+`37310` Hz for centers `453000000` and `453012500` Hz respectively. These are
+lab calibration values, not portable defaults; recalibrate for another receiver,
+fixture or sample-rate configuration.

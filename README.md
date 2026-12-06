@@ -35,6 +35,16 @@ This project provides a native driver for those constraints, without requiring a
 - Rate testing and intent presets
 - C API for ESP-IDF applications
 
+### P1 EP0 benchmark status
+
+The experimental P1 EP0 executor is compiled only when
+`CONFIG_ESP_RTL_SDR_P1` is enabled and remains default-off (`SYNC` is the
+default; `PROGRAM` is opt-in). The integrated Tab5 qualification showed a
+small headless latency improvement and equal `11/40` identified catches in the
+tested full OrcSDR scan; it is not a general RF or scanner-catch claim. See the
+[P1 optimization overview](docs/EP0_OPTIMIZATION.md), [qualification report](docs/research/P1_TAB5_QUALIFICATION_2026-12-06.md)
+and [scanner call review](docs/research/P1_SCANNER_CALL_REVIEW.md).
+
 The driver supplies I/Q samples and hardware control. Decoders, audio, displays, and networking belong to the application using it.
 
 ## Supported receivers

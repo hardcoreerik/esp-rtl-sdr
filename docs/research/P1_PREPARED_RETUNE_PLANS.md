@@ -7,3 +7,5 @@ Only Blog V4/V4L with PROGRAM enabled and outside the measured-bandwidth sample-
 Only the stable calculation is reused. Ordering, tuner-shadow merging, lock read, frontend selection, FIFO reset, natural bulk drain and the metadata fence still follow live state. No prepared plan is a hardware script. Separate handles cannot share plans. A stale slot should be replaced explicitly, not retried blindly. `plan_hits` records reuse rather than inferred timing savings.
 
 Host equivalence tests use the real tuning/adapter logic and compare prepared versus calculated writes; physical rebinding/route/recovery behavior is part of the separate qualification gate. The full option list and first A/B run are in the [implementation and handoff](P1_EP0_EXECUTION_IMPLEMENTATION.md).
+
+The integrated Tab5 prepared run recorded `plan_hits=50/50`. Preparing the PLL bytes produced no measurable additional gain over PROGRAM alone in that pilot. See the [qualification report](P1_TAB5_QUALIFICATION_2026-12-06.md).

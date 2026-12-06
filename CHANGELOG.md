@@ -2,7 +2,13 @@
 
 ## P1 EP0 research candidate (unreleased)
 
-- Add opt-in EP0 instrumentation, bounded USB client-loop dispatch and two prepared V4/V4L benchmark slots. Production defaults are unchanged. No new hardware qualification or retune latency claim.
+- Add opt-in EP0 instrumentation, bounded USB client-loop dispatch and two prepared V4/V4L benchmark slots. Production defaults are unchanged. That research candidate carried no hardware qualification or retune latency claim.
+
+## P1 EP0 qualification (unreleased; integrated P0+P1)
+
+- Qualified integrated revision `8f7f376262a43ce0c4c76209c1eb8fca2c313cf4` on a Tab5 with an RTL-SDR Blog V4L and conducted RF witness. P1 remains default-off and opt-in (`SYNC` is the default; `PROGRAM` is experimental).
+- In paired headless `4x4096` runs, `PROGRAM` reduced median `metadata_us` by `0.948 ms` and same-block `guarded_rf_us` by `0.873 ms` versus `SYNC`; prepared plans were neutral within boot jitter.
+- Full OrcSDR scanning was neutral on identified catches (`11/40` for both modes), with zero USB errors or ring drops. The secondary PROGRAM mix/real-capture/silent-false-lock sweep was not run. See the [P1 Tab5 qualification report](docs/research/P1_TAB5_QUALIFICATION_2026-12-06.md).
 
 ## Research candidate (unreleased; not hardware-qualified)
 ## P0 research milestone 5 (unreleased)

@@ -25,7 +25,8 @@
 #define RTL_LOGD(...) ((void)0)
 #define RTL_LOGW(...) ((void)0)
 #define RTL_LOGE(...) ((void)0)
-#define ESP_LOGI(...) ((void)0)
+// Keep log-only expressions compiled while suppressing host trace output.
+#define ESP_LOGI(tag, ...) do { if (false) std::printf(__VA_ARGS__); } while (0)
 #define ESP_LOGW(...) ((void)0)
 #define pdTRUE 1
 #define pdMS_TO_TICKS(ms) (ms)

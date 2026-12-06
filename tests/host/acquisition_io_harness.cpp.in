@@ -1,3 +1,5 @@
+#include "rtl_metrics_guard.hpp"
+#include <mutex>
 #include "rtl_progress.hpp"
 #include "rtl_acquisition.hpp"
 #include <cstring>
@@ -9,6 +11,7 @@ using TickType_t = unsigned;
 using SemaphoreHandle_t = void *;
 struct AcquisitionRuntime { rtl_acq::Sidecar<2> sidecar; rtl_acq::Cursor read_cursor; uint32_t pull_pending_causes=0; uint64_t metadata_drop_bytes=0; };
 struct esp_rtl_sdr_handle {
+    mutable std::mutex metrics_mux;
     rtl_progress::Tracker progress;
     uint8_t *pull_buf; size_t pull_cap;
     std::atomic<size_t> pull_w{0}, pull_r{0};

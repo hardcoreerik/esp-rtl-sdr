@@ -1927,3 +1927,7 @@ epoch, tuning generation, and per-consumer loss and guard classification.
 ### Callback admission during uninstall
 
 An uninstall attempt from an event callback returns ERR_REENTRANT. An external attempt while another callback is active returns ERR_BUSY without beginning teardown; retry after stopping/quiescing callbacks. No new events are dispatched after destruction begins. This is not a raw-handle lifetime guarantee; see API.md.
+
+### Legacy metrics consistency
+
+get_metrics/get_stream_stats and health queries copy legacy counters under the same short critical section used by writers. Effective rate is calculated from the copied byte count, not an independent live read. get_capture_meta protects its counter subset; current configuration and per-byte acquisition metadata remain separate. No global transaction, physical continuity guarantee or public ABI change.

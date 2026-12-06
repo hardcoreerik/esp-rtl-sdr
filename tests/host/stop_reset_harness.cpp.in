@@ -1,3 +1,5 @@
+#include "rtl_metrics_guard.hpp"
+#include <mutex>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -7,6 +9,7 @@
 #define ESP_LOGW(...) ((void)0)
 #define pdTRUE 1
 struct esp_rtl_sdr_handle {
+    mutable std::mutex metrics_mux;
     std::atomic<bool> ep0_sideband_busy{false},ctrl_inflight{false},start_inflight{false},stop_inflight{false};
     bool streaming=true,pause_resubmit=false,device_gone=false,iface_claimed=true,destroying=false,uninstall_active=false;
     bool frontend_applied_valid=true,pending_gain=true,pending_gain_mode=true,pending_bias=true,pending_rtl_agc=true,pending_bandwidth=true,bandwidth_applied_valid=true;

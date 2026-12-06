@@ -296,3 +296,7 @@ Discovery-only identification reserves the USB address until its SDK handle clos
 ### Concurrent event callback ownership
 
 Callbacks may overlap on different tasks; application callback state must be synchronized. The driver tracks each invocation separately. Uninstall from a callback returns REENTRANT; another task receives BUSY while any callback is active, without starting destruction. Events are suppressed once destruction begins. Stop/quiesce consumers before uninstall, and externally serialize raw-handle lifetime. Callbacks must return normally; do not delete the invoking task or unwind across the C API.
+
+### Legacy metrics synchronization
+
+Legacy counter updates and snapshots share a short per-handle critical section. Effective rate is derived from the captured bytes and stream start time. Capture metadata counters, stream statistics, health and last error are protected against concurrent partial counter updates. Configuration scalars, progress counters and acquisition metadata can describe different instants; these APIs are not a global transactional snapshot or physical RF-validity proof. Public struct layouts and legacy counter units are unchanged.

@@ -60,3 +60,33 @@ Reset before the next configuration. Repeat with smaller USB transfer sizes and 
 Send GUARD 10000 before RUN to exercise an example 10 ms observed-sample exclusion guard. This value is a lab input, not a validated default. GUARD 0 disables it (settling unknown). The benchmark checks generation advancement and ordered phase timestamps, emits BENCH PHASE and reports guard_passed_us separately from the conducted RF witness. The capture utility supports --guard 10000. See ../../docs/SCANNER_ACQUISITION_CONTRACT.md.
 
 Single-receiver higher-rate retune tests: use RUN 2560000 16384 6 453000000 453012500 10 and RUN 3200000 16384 6 453000000 453012500 10 after baseline passes. These are retune tests, not sustained throughput or loss-free certification.
+
+### P1 executor comparison
+
+The benchmark defaults to `EP0 SYNC` even with P1 compiled in. Select settings
+before the one run per boot. Use `DIAG ON` for trace-byte comparison, then
+`DIAG OFF` for quiet timing. Keep the same image, guard, tuner and geometry.
+
+```text
+EP0 SYNC
+DIAG ON
+GUARD 10000
+RUN 240000 4096 4 453000000 453012500 10
+COUNTERS
+```
+
+After reset, repeat with `EP0 PROGRAM`. To test prepared pairs under PROGRAM:
+
+```text
+EP0 PROGRAM
+DIAG OFF
+PREPARE 453000000 453012500
+EXECUTE 240000 4096 4 10
+COUNTERS
+CLEAR
+```
+
+`PREPARE OFF` disables the prepared pair before RUN. `PREPARE` queues the pair;
+actual plan creation occurs after the receiver starts. `COUNTERS` shows the
+last retained result, and `CLEAR` clears that saved snapshot, not a live stream.
+See the [P1 qualification handoff](../../docs/research/P1_EP0_EXECUTION_IMPLEMENTATION.md).

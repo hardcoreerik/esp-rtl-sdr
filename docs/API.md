@@ -315,3 +315,10 @@ are still outstanding. Acceptance is not proof of applied configuration.
 
 
 Configuration validators reject invalid delivery-mode and preset representations with ESP_ERR_INVALID_ARG.
+
+### Experimental P1 benchmark interface
+
+The optional P1 functions are benchmark-only and available when
+`CONFIG_ESP_RTL_SDR_P1` is enabled. They do not change existing public driver
+defaults or the control mailbox contract. See [P1 optimization](EP0_OPTIMIZATION.md)
+for scope, firmware instructions and qualification status.

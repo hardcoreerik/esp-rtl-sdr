@@ -36,6 +36,7 @@
 #if CONFIG_ESP_RTL_SDR_P1
 #include "rtl_ep0_trace.hpp"
 #include "rtl_ep0_program.hpp"
+#include "esp_rtl_sdr_p1.h"
 #endif
 #include "rtl_profile.hpp"
 #include "rtl_progress.hpp"
@@ -391,6 +392,16 @@ struct esp_rtl_sdr_handle {
     rtl_ep0::Trace<96> ep0_trace;
     std::atomic<bool> ep0_trace_enabled{false};
     bool ep0_engine_enabled = false; // configured before stream start
+    struct Prepared {
+        uint64_t epoch{}, config_revision{};
+        usb_device_handle_t device{};
+        RtlProfileId profile{};
+        uint32_t rf{}, tuner_hz{}, if_hz{}, rate{}, route{}, recoveries{};
+        uint8_t pll[5]{};
+    } ep0_plans[2];
+    const Prepared *ep0_selected_plan{};
+    std::atomic<bool> ep0_plan_invalid[2]{};
+    uint32_t ep0_plan_hits{};
     rtl_ep0::Program ep0_program;
     rtl_ep0::Cursor ep0_cursor;
     rtl_ep0_trace_t ep0_attempt{};
@@ -1874,6 +1885,15 @@ static esp_err_t run_tune(esp_rtl_sdr_handle *h, uint32_t frequency_hz,
     const double xtal_hz = rtl_profile_pll_xtal_hz(profile);
     const double if_offset_hz = tuner_if_hz != 0 ? static_cast<double>(tuner_if_hz)
                                                   : rtl_profile_pll_if_offset_hz(profile);
+#if CONFIG_ESP_RTL_SDR_P1
+    if (h && h->ep0_selected_plan && h->ep0_selected_plan->rf == frequency_hz) {
+        const auto &p=*h->ep0_selected_plan;
+        if (p.tuner_hz!=tune_hz || p.if_hz!=if_offset_hz) return ESP_ERR_INVALID_STATE;
+        r16_setup=p.pll[0]; r16_active=p.pll[1];
+        r20=p.pll[2]; r21=p.pll[3]; r22=p.pll[4];
+        ++h->ep0_plan_hits;
+    } else
+#endif
     if (!encode_r820_pll(tune_hz, xtal_hz, if_offset_hz, &r16_setup, &r16_active, &r20, &r21,
                          &r22)) {
         return ESP_RTL_SDR_ERR_BAD_FREQ;
@@ -2340,6 +2360,11 @@ static bool acquisition_epoch(esp_rtl_sdr_handle *h, uint32_t reason, bool certa
                               const esp_rtl_sdr_retune_timing_t *timing = nullptr)
 {
     if (h->device_gone || (reason != ESP_RTL_SDR_ACQ_START && !h->streaming)) certain = false;
+#if CONFIG_ESP_RTL_SDR_P1
+    if (!certain || reason!=ESP_RTL_SDR_ACQ_RETUNE) {
+        for (auto &invalid : h->ep0_plan_invalid) invalid=true;
+    }
+#endif
     h->control_configuration_certain = certain;
     auto *a = h->acquisition;
     if (!a) return true;
@@ -3008,6 +3033,28 @@ static esp_err_t apply_captured_sideband(esp_rtl_sdr_handle *h, const Batch &bat
     return err;
 }
 
+#if CONFIG_ESP_RTL_SDR_P1
+static uint64_t ep0_config_revision(esp_rtl_sdr_handle *h)
+{
+    const auto view=h->control_mailbox.view();
+    uint64_t revision=0;
+    for (unsigned i=0;i<rtl_control::count;++i)
+        if (i!=static_cast<unsigned>(rtl_control::Kind::Frequency))
+            revision=std::max(revision,view.requests[i].revision);
+    return revision;
+}
+
+static bool ep0_plan_current(esp_rtl_sdr_handle *h,unsigned slot)
+{
+    if (slot>=std::size(h->ep0_plans) || h->ep0_plan_invalid[slot]) return false;
+    const auto &p=h->ep0_plans[slot];
+    return p.epoch && p.epoch==h->control_mailbox.epoch() && p.device==h->dev &&
+        p.profile==h->profile && p.rate==h->sample_rate_sps && p.route==h->hf_direct_requested_min_hz &&
+        p.recoveries==h->ep_recoveries && p.config_revision==ep0_config_revision(h) &&
+        h->control_configuration_certain && !h->device_gone && !h->ep_stall_recover;
+}
+#endif
+
 static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h, uint64_t expected_epoch)
 {
     if (h == nullptr || !h->streaming || h->device_gone || !expected_epoch ||
@@ -3092,6 +3139,15 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h, uint64_t expected_e
         ? static_cast<uint32_t>(width_request.value) : h->bandwidth_requested_hz;
     uint32_t applied_width = requested_width;
     bool rate_applied = false;
+#if CONFIG_ESP_RTL_SDR_P1
+    h->ep0_selected_plan=nullptr;
+    const unsigned tag=static_cast<uint64_t>(frequency_request.value)>>32;
+    if (tag) {
+        if (!ep0_plan_current(h,tag-1) || h->ep0_plans[tag-1].rf!=tune_hz)
+            err=ESP_ERR_INVALID_STATE;
+        else h->ep0_selected_plan=&h->ep0_plans[tag-1];
+    }
+#endif
     if (!live_batch()) err = ESP_RTL_SDR_ERR_NOT_STREAMING;
     if (err == ESP_OK) {
         const auto ppm_request = batch.get(rtl_control::Kind::Ppm);
@@ -3193,6 +3249,9 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h, uint64_t expected_e
         consumed |= batch.mask & kBandwidthControlMask;
     }
 
+#if CONFIG_ESP_RTL_SDR_P1
+    h->ep0_selected_plan=nullptr;
+#endif
     esp_rtl_sdr_retune_timing_t timing{};
     timing.apply_started_us=t_rt0; timing.transfers_drained_us=t_drained;
     timing.tuner_done_us=t_tuned; timing.frontend_done_us=t_frontend; timing.fifo_done_us=t_fifo;
@@ -5604,6 +5663,10 @@ esp_err_t esp_rtl_sdr_retune_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_
 
     return apply_pending_retune(handle, request_epoch);
 }
+
+#if CONFIG_ESP_RTL_SDR_P1
+#include "rtl_ep0_benchmark.inc"
+#endif
 
 esp_err_t esp_rtl_sdr_stop(esp_rtl_sdr_handle_t handle, uint32_t timeout_ms)
 {

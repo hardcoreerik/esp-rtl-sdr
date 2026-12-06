@@ -9,6 +9,9 @@
 #include <mutex>
 #include <vector>
 #include "esp_rtl_sdr.h"
+#include "esp_rtl_sdr_p1.h"
+#include "measured_gain_bias_v4.hpp"
+#include "transfers_blog_v3.hpp"
 #include "rtl_ep0_program.hpp"
 #include "rtl_ep0_trace.hpp"
 #include "rtl_control_mailbox.hpp"
@@ -56,6 +59,14 @@ struct esp_rtl_sdr_handle {
     uint8_t tuner_reg_val[32]{},tuner_reg05_low_bits{},tuner_reg07{};
     esp_rtl_sdr_gain_mode_t gain_mode=ESP_RTL_SDR_GAIN_MODE_AUTO;
     std::atomic<int> freq_correction_ppm{0};
+    std::atomic<uint32_t> sample_rate_sps{240000},hf_direct_requested_min_hz{0};
+    unsigned ep_recoveries{};
+    bool control_configuration_certain=true,bias_tee_want=false,frontend_applied_valid=false;
+    void *acquisition=this;
+    MeasuredV4FrontendPlan frontend_applied{};
+    std::atomic<bool> ep0_sideband_busy{false};
+    bool start_inflight=false,uninstall_active=false;
+    esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
     // PRODUCTION_ENGINE_FIELDS
 };
 static esp_rtl_sdr_handle *current;
@@ -104,6 +115,19 @@ static int usb_host_transfer_submit_control(void*,usb_transfer_t *x) {
 const RtlTunerDriver *rtl_tuner_driver_for_profile(RtlProfileId){return nullptr;}
 #include "rtl_ep0_dispatch.inc"
 // PRODUCTION_FUNCTIONS
+struct HandleLock { HandleLock(esp_rtl_sdr_handle*,unsigned){} bool ok(){return true;} };
+static bool handle_ok(esp_rtl_sdr_handle *h){return h!=nullptr;}
+static int check_not_reentrant(esp_rtl_sdr_handle*) {return ESP_OK;}
+static int apply_pending_retune(esp_rtl_sdr_handle*,uint64_t){return ESP_OK;}
+#define ESP_ERR_NOT_FOUND 0x105
+// PRODUCTION_BENCHMARK
+static int hop(esp_rtl_sdr_handle *h,uint32_t rf) {
+    int e=run_records(h,kBlogV3TunerRepeaterOn,std::size(kBlogV3TunerRepeaterOn));
+    if(e==ESP_OK) e=run_tune(h,rf);
+    if(e==ESP_OK) e=run_band_frontend(h,rf);
+    if(e==ESP_OK) e=run_acquisition_fifo_reset(h);
+    return e;
+}
 
 int main() {
     esp_rtl_sdr_handle base,experiment;
@@ -113,8 +137,8 @@ int main() {
         base.profile=experiment.profile=profile;
         base.tuner_reg_known=experiment.tuner_reg_known=0;
         for(unsigned rf : {7100000u,99000000u,99100000u,433920000u,99000000u}) {
-            current=&base; wire.clear(); assert(run_tune(&base,rf)==ESP_OK); auto expected=wire;
-            current=&experiment; wire.clear(); assert(run_tune(&experiment,rf)==ESP_OK);
+            current=&base; wire.clear(); assert(hop(&base,rf)==ESP_OK); auto expected=wire;
+            current=&experiment; wire.clear(); assert(hop(&experiment,rf)==ESP_OK);
             assert(expected==wire && base.tuner_reg_known==experiment.tuner_reg_known);
             assert(!std::memcmp(base.tuner_reg_val,experiment.tuner_reg_val,32));
         }
@@ -139,6 +163,33 @@ int main() {
         if(!current->control_mailbox.epoch()) current->control_mailbox.open();
     }
     revoke=0; wire.clear(); assert(run_tune(current,99000000)==ESP_OK);
+    // Explicitly prepared PLL bytes must reproduce the calculated trace.
+    auto &plan=current->ep0_plans[0];
+    plan.rf=99000000; plan.tuner_hz=rtl_profile_tuner_frequency_hz(current->profile,plan.rf,false);
+    plan.if_hz=rtl_profile_pll_if_offset_hz(current->profile);
+    auto *regs=plan.pll;
+    assert(encode_r820_pll(plan.tuner_hz,rtl_profile_pll_xtal_hz(current->profile),plan.if_hz,
+        regs,regs+1,regs+2,regs+3,regs+4));
+    current->ep0_selected_plan=&plan; current->tuner_reg_known=0; wire.clear();
+    assert(run_tune(current,plan.rf)==ESP_OK);
+    auto prepared_wire=wire;
+    current->ep0_selected_plan=nullptr; current->tuner_reg_known=0; wire.clear();
+    assert(run_tune(current,plan.rf)==ESP_OK && wire==prepared_wire);
+    current->ep0_selected_plan=&plan; ++plan.tuner_hz; wire.clear();
+    assert(run_tune(current,plan.rf)!=ESP_OK && wire.empty());
+    current->ep0_selected_plan=nullptr;
+    current->retune_busy=false;
+    assert(rtl_p1_prepare(current,0,99000000)==ESP_OK);
+    assert(rtl_p1_execute(current,0)==ESP_OK);
+    auto request=current->control_mailbox.peek(rtl_control::Kind::Frequency);
+    assert((uint64_t(request.value)>>32)==1 && uint32_t(request.value)==99000000);
+    assert(current->control_mailbox.publish(current->control_mailbox.epoch(),rtl_control::Kind::Gain,10));
+    assert(rtl_p1_execute(current,0)==ESP_ERR_INVALID_STATE);
+    current->control_mailbox.close(); current->control_mailbox.open();
+    assert(rtl_p1_execute(current,0)==ESP_ERR_INVALID_STATE);
+    assert(rtl_p1_prepare(current,1,99100000)==ESP_OK);
+    ++current->ep_recoveries; assert(!ep0_plan_current(current,1));
+    current->retune_busy=true;
     rtl_ep0::Program group{}; assert(group.append({0x34,0x600,0xc0,1,{}},0x40,0x40));
     current->x.data_buffer[8]=0; assert(ep0_execute(current,group)==ESP_RTL_SDR_ERR_USB);
     assert(current->ep0_cursor.result==rtl_ep0::Result::Verify);

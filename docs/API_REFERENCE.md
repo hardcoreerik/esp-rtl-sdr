@@ -1946,3 +1946,12 @@ are still outstanding. Acceptance is not proof of applied configuration.
 
 
 The install and stream configuration validators inspect delivery mode and preset before using their values. Invalid numeric representations return ESP_ERR_INVALID_ARG.
+
+### P1 opt-in benchmark functions
+
+`esp_rtl_sdr_p1.h` declares the experimental `rtl_p1_configure` (idle only),
+`rtl_p1_prepare` and `rtl_p1_execute` (handle-owned slot),
+`rtl_p1_stats` and `rtl_p1_trace` (bounded diagnostics). These are not part
+of the stable driver ABI. For eligibility, stale-plan handling and the
+difference between accepted and applied controls, see
+[prepared plans](research/P1_PREPARED_RETUNE_PLANS.md).

@@ -1,5 +1,9 @@
 # Changelog — esp-rtl-sdr
 
+## P1 EP0 research candidate (unreleased)
+
+- Add opt-in EP0 instrumentation, bounded USB client-loop dispatch and two prepared V4/V4L benchmark slots. Production defaults are unchanged. No new hardware qualification or retune latency claim.
+
 ## Research candidate (unreleased; not hardware-qualified)
 ## P0 research milestone 5 (unreleased)
 - Bound compatible sideband service during successful retunes, fence retune event pairs, independently own PPM revisions, capture HF route preference, and preserve rate uncertainty after partial writes. Integrated host and ESP-IDF 5.5.4 build gates passed; IDF 6.1 and hardware gates pending.

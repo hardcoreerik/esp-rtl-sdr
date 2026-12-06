@@ -11,6 +11,16 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
+
+// Inspect C ABI input before loading a potentially invalid C++ enum value.
+template<class Enum>
+static auto enum_bits(const Enum& value)
+{
+    std::make_unsigned_t<std::underlying_type_t<Enum>> bits{};
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Recommended rates (discovery / passport defaults)                          */
@@ -321,7 +331,7 @@ esp_err_t esp_rtl_sdr_config_validate(const esp_rtl_sdr_config_t *config)
     if (local.usb_task_core_id != 0xFF && local.usb_task_core_id > 1) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (local.delivery_mode > ESP_RTL_SDR_DELIVERY_READ) {
+    if (enum_bits(local.delivery_mode) > ESP_RTL_SDR_DELIVERY_READ) {
         return ESP_ERR_INVALID_ARG;
     }
     /* pull_ring_bytes 0 = auto; else must be even and within a sane bound */
@@ -352,7 +362,7 @@ esp_err_t esp_rtl_sdr_stream_config_validate(const esp_rtl_sdr_stream_config_t *
     std::memcpy(&local, stream, stream->struct_size);
     local.struct_size = sizeof(local);
 
-    if (local.preset > ESP_RTL_SDR_PRESET_CUSTOM_HZ) {
+    if (enum_bits(local.preset) > ESP_RTL_SDR_PRESET_CUSTOM_HZ) {
         return ESP_ERR_INVALID_ARG;
     }
     if (local.sample_rate_sps != 0 &&

@@ -44,8 +44,8 @@ static void lifecycle() {
     std::puts("lifecycle admission, stale ownership, coherent view, priority: PASS");
 }
 
-static void stress() {
-    constexpr uint32_t seed = 0x504f2027u, operations = 1000000;
+static void stress(uint32_t seed) {
+    constexpr uint32_t operations = 1000000;
     std::mt19937 rng(seed);
     Box b;
     uint64_t epoch = b.open(), previous_epoch = 0;
@@ -113,8 +113,8 @@ static void stress() {
 
 static void concurrent() {
     Box b; const auto epoch = b.open();
-    constexpr unsigned per_producer = 20000, producers = 5;
-    const std::array<Kind, producers> kinds{F, R, B, A, W};
+    constexpr unsigned per_producer = 20000, producers = count;
+    const std::array<Kind, producers> kinds{F, R, G, M, B, A, W, Kind::Ppm};
     std::atomic<unsigned> done{0};
     std::array<std::thread, producers> workers;
     for (unsigned i = 0; i < producers; ++i) workers[i] = std::thread([&, i] {
@@ -136,4 +136,8 @@ static void concurrent() {
     for (auto k : kinds) CHECK(last.at(static_cast<unsigned>(k)) == per_producer);
     std::printf("concurrent_publications=%u final_values_preserved=%u mailbox_host_bytes=%zu\n", producers * per_producer, producers, sizeof(Box));
 }
-int main() { lifecycle(); stress(); concurrent(); }
+int main() {
+    lifecycle();
+    for (uint32_t seed : {0x504f2027u, 0x504f2028u, 0x504f2029u}) stress(seed);
+    concurrent();
+}

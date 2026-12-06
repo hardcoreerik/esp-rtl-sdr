@@ -245,3 +245,7 @@ target_include_directories(esp_rtl_sdr_metrics_snapshot_tests PRIVATE stubs ../.
 target_link_libraries(esp_rtl_sdr_metrics_snapshot_tests PRIVATE Threads::Threads)
 add_test(NAME metrics_snapshot COMMAND esp_rtl_sdr_metrics_snapshot_tests)
 set_tests_properties(metrics_snapshot PROPERTIES TIMEOUT 15)
+add_executable(esp_rtl_sdr_control_mailbox_tests test_control_mailbox.cpp)
+target_include_directories(esp_rtl_sdr_control_mailbox_tests PRIVATE ../../private)
+target_link_libraries(esp_rtl_sdr_control_mailbox_tests PRIVATE Threads::Threads)
+add_test(NAME control_mailbox COMMAND esp_rtl_sdr_control_mailbox_tests)

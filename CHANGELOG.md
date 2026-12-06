@@ -7,6 +7,9 @@
 - **P0 legacy metrics:** synchronize counter writes/snapshots across USB, delivery and readers; calculate effective rate from a snapshot, guard 64-bit counts/timestamps, make current RF/rate scalars atomic, and sample IQ extrema before slot publication. 30 host suites and native build pass; target overhead and compound config synchronization pending.
 
 - **P0 callback ownership:** track overlapping and nested callbacks independently; classify async controls by actual caller, atomically reject uninstall while callbacks are active, suppress events after destruction admission. Reproduced original race; 29 host suites and native build pass.
+
+- **P0 control ownership milestone 3 (research, not qualified):** all live sideband requests now share the revision-owned mailbox; atomic retune priority, revision-specific cross-control cancellation, requested shadows, pending bias OFF retention fence and actual worker regressions. Focused host and sanitizer tests pass; full suite/native/hardware qualification outstanding.
+
 - **P0 control ownership (research milestone, not qualified):** route live frequency and rate requests through a revision-owned SMP mailbox, snapshot after natural drain, guard old callers by stream generation, and retire only the captured revisions. Focused source-extracted worker and mailbox tests pass with host mocks and ASan/UBSan; full host, ESP-IDF and physical qualification pending. Sideband races remain.
 
 - **P0 probe attachment:** reserve USB claims during temporary identification, fence promotion against observed detach and outstanding control ownership, preserve deferred close claims, and synchronize candidate claim reads. 28 host suites and native build pass; physical hotplug and multi-handle tests pending.

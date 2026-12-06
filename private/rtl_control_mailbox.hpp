@@ -66,10 +66,19 @@ public:
         const auto i = static_cast<unsigned>(k);
         return i < count && (pending_ & bit(k)) ? requests_[i] : Request{};
     }
-    Batch begin(uint32_t mask = all, Counter expected_epoch = 0) {
+    // Last accepted value, including terminal or superseded requests, within
+    // this admission epoch. Intended for requested-value getters, not readback.
+    Request latest(Kind k) {
+        std::lock_guard<Lock> guard(lock_);
+        const auto i = static_cast<unsigned>(k);
+        return epoch_ && i < count ? requests_[i] : Request{};
+    }
+    // Check priority and capture under the same lock: a sideband worker must
+    // not snapshot controls for a future RF route while a retune is pending.
+    Batch begin(uint32_t mask = all, Counter expected_epoch = 0, uint32_t blocked = 0) {
         std::lock_guard<Lock> guard(lock_);
         mask &= pending_;
-        if (!epoch_ || (expected_epoch && expected_epoch != epoch_) || active_ || !mask) return {};
+        if (!epoch_ || (expected_epoch && expected_epoch != epoch_) || active_ || !mask || (pending_ & blocked)) return {};
         const auto ticket = next();
         if (!ticket) return {};
         active_ = ticket;
@@ -94,7 +103,10 @@ public:
         return true;
     }
 private:
-    void invalidate() { epoch_ = active_ = 0; pending_ = active_mask_ = 0; }
+    void invalidate() {
+        epoch_ = active_ = 0; pending_ = active_mask_ = 0;
+        requests_ = {};
+    }
     Counter next() {
         if (serial_ == std::numeric_limits<Counter>::max()) { invalidate(); return 0; }
         return ++serial_;

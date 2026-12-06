@@ -222,3 +222,8 @@ endif()
 add_executable(esp_rtl_sdr_probe_attachment_tests ${CMAKE_CURRENT_BINARY_DIR}/test_actual_probe_attachment.cpp)
 target_include_directories(esp_rtl_sdr_probe_attachment_tests PRIVATE stubs ../../include ../../private)
 add_test(NAME probe_attachment COMMAND esp_rtl_sdr_probe_attachment_tests)
+
+add_executable(esp_rtl_sdr_control_mailbox_tests test_control_mailbox.cpp)
+target_include_directories(esp_rtl_sdr_control_mailbox_tests PRIVATE ../../private)
+target_link_libraries(esp_rtl_sdr_control_mailbox_tests PRIVATE Threads::Threads)
+add_test(NAME control_mailbox COMMAND esp_rtl_sdr_control_mailbox_tests)

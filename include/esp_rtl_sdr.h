@@ -460,7 +460,7 @@ typedef struct {
     const uint8_t *data;
     size_t bytes;          /**< always even; multiple of 2 */
     uint32_t sequence;     /**< monotonic per stream, wraps */
-    uint32_t frequency_hz; /**< LO after last successful tune */
+    uint32_t frequency_hz; /**< LO after last successful tune, or zero if configuration uncertain */
     uint32_t sample_rate_sps;
     int64_t host_timestamp_us; /**< esp_timer_get_time() style; 0 if unknown */
     /**
@@ -478,6 +478,7 @@ typedef struct {
 #define ESP_RTL_SDR_IQ_FLAG_NONE           0u
 #define ESP_RTL_SDR_IQ_FLAG_SHORT_TRANSFER (1u << 0) /**< URB shorter than transfer_bytes */
 #define ESP_RTL_SDR_IQ_FLAG_OVERRUN        (1u << 1) /**< free-slot / filled-queue miss */
+#define ESP_RTL_SDR_IQ_FLAG_CONTROL_UNCERTAIN (1u << 2) /**< Hardware configuration is uncertain; reject RF labels. */
 
 /** bind_device_index sentinel: claim the first USB address not owned by another handle. */
 #define ESP_RTL_SDR_BIND_ANY ((size_t)(-1))

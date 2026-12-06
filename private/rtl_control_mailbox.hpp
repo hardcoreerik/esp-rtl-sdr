@@ -29,11 +29,27 @@ public:
             return i < count && (mask & bit(k)) ? requests[i] : Request{};
         }
     };
+    struct View {
+        Counter epoch{};
+        uint32_t mask{};
+        std::array<Request, count> requests{};
+        Request latest(Kind k) const {
+            const auto i = static_cast<unsigned>(k);
+            return epoch && i < count ? requests[i] : Request{};
+        }
+        Request peek(Kind k) const {
+            return (static_cast<unsigned>(k) < count && (mask & bit(k))) ? latest(k) : Request{};
+        }
+    };
     // Epoch and revisions share a monotonic identity source. Exhaustion fails
     // closed rather than allowing an ABA collision (practically unreachable at 64 bits).
-    Counter open() {
+    Counter open() { return open_if([] { return true; }); }
+    // The predicate must read only short, nonblocking lifecycle metadata.
+    // Publish the epoch under the same lock used for fault invalidation.
+    template<class Predicate>
+    Counter open_if(Predicate admitted) {
         std::lock_guard<Lock> guard(lock_);
-        if (epoch_ != 0) return 0;
+        if (epoch_ != 0 || !admitted()) return 0;
         epoch_ = next();
         return epoch_;
     }
@@ -56,6 +72,14 @@ public:
         requests_[i] = {value, revision};
         pending_ |= bit(k);
         return revision;
+    }
+    View view() {
+        std::lock_guard<Lock> guard(lock_);
+        return {epoch_, pending_, requests_};
+    }
+    bool current(const Batch& batch) {
+        std::lock_guard<Lock> guard(lock_);
+        return batch.ticket && batch.epoch == epoch_ && batch.ticket == active_;
     }
     uint32_t pending() {
         std::lock_guard<Lock> guard(lock_);

@@ -1,3 +1,4 @@
+#include "rtl_control_mailbox.hpp"
 #include <cstdint>
 #include <cassert>
 #include <cstdio>
@@ -5,6 +6,7 @@
 #include "rtl_progress.hpp"
 using TickType_t=uint32_t;
 struct esp_rtl_sdr_handle {
+    rtl_control::Mailbox<std::mutex> control_mailbox;
     rtl_progress::Tracker progress;
     bool streaming=true, pause_resubmit=false, ep_stall_recover=false,device_gone=false;
     uint32_t live_urbs=3;
@@ -34,6 +36,7 @@ static void set_error_unlocked(esp_rtl_sdr_handle*h,esp_err_t err){h->last_error
 static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){++interrupts;}
 // ACTUAL_DRAIN
 static void reset(esp_rtl_sdr_handle&h,unsigned natural,unsigned after_flush){
+    h.control_mailbox.close(); (void)h.control_mailbox.open();
     h.streaming=true; h.pause_resubmit=false; h.ep_stall_recover=false; h.device_gone=false; h.live_urbs=3; h.dev=reinterpret_cast<void*>(1); h.state=ESP_RTL_SDR_STATE_STREAMING; h.last_error=ESP_OK; h.progress.reset(0); active=&h;ticks=0;calls=interrupts=0;flushed=flush_fail=false;
     natural_done=natural;flush_done=after_flush;error_at=detach_at=10000;
 }

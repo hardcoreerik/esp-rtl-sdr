@@ -340,3 +340,129 @@ Frequency/rate candidate: revision-specific acknowledgment, stream-generation ad
 ### P0 control synchronization research milestone 3
 
 All seven live controls migrated to the mailbox; exact extracted retune, sideband and stop workers passed deterministic host tests with USB mocks and ASan/UBSan. Captured bandwidth/gain supersession is revision-scoped; pending bias OFF blocks public-stop bias retention. Requested shadows are not physical readbacks. Complete lifecycle/callback/applied-state synchronization and full qualification remain open. See [implementation evidence](research/P0_CONTROL_SYNCHRONIZATION_IMPLEMENTATION.md).
+
+
+## Imported upstream reliability evidence (5e558ba; not new candidate validation)
+
+## P0.4 milestone B: overlapping callback ownership (2026-12-05)
+
+The prior global callback task and depth did not identify concurrent
+emitters. A real host two-thread interleaving of extracted production
+emit_after_unlock/check_not_reentrant reproduced the failure before the
+fix (build/p0-callback-red.log): the first callback was incorrectly
+treated as an ordinary caller while a second callback was active.
+
+Replace the single owner with an intrusive stack-frame registry under a
+short per-handle SMP critical section. Each invocation registers its own
+frame and removes only that frame, including nested invocations and
+non-LIFO returns across tasks. Retune/live-rate async classification
+uses the same per-task guard. No lock across user code, no heap or
+fixed slot limit. All registry operations are under callback_mux.
+Uninstall atomically checks membership/emptiness and closes admission
+under that mux while holding the API lock. Reentrant uninstall returns
+REENTRANT, other active callbacks return BUSY without entering destruction;
+new events are suppressed after destruction begins, including internal
+stop events. Worker join remains required. Lock order API -> callback mux;
+never acquire API while holding callback mux. Callback must return
+normally; do not delete its task, longjmp or throw across the C API.
+
+This protects admitted callbacks, not arbitrary raw-handle lifetime:
+external owner must quiesce other API calls before uninstall, including
+calls between API unlock and dispatch. Application callbacks may overlap;
+their own state must be thread-safe. No serialization of user callback
+execution, no new public API. Prefer stopping and quiescing consumers
+before uninstall to avoid BUSY retries.
+
+Host 29/29 suites, 10 actual callback checks with two host threads,
+nested emission, unrelated task allowed, and destruction suppression;
+27 actual uninstall checks including foreign active callback rejection.
+Initial green build required adding the private include path to the
+existing uninstall fixture; full suite then passed. Native ESP-IDF 5.5.4
+benchmark app 0x61930 (399664 bytes, 62% free), +32 bytes vs 8a7e864.
+Physical stack/critical-section overhead unmeasured. No physical access.
+Logs build/p0-callback-red.log, build/p0-callback-host-build.log,
+build/p0-callback-host-tests.log, build/p0-callback-idf.log.
+
+Reproduce from checkout:
+```powershell
+cmake -S tests/host -B build/host-vs -G "Visual Studio 17 2022"
+cmake --build build/host-vs --config Debug --parallel 4
+ctest --test-dir build/host-vs -C Debug --output-on-failure | Tee-Object build/p0-callback-host-tests.log
+& build/host-vs/Debug/esp_rtl_sdr_callback_ownership_tests.exe
+& build/host-vs/Debug/esp_rtl_sdr_actual_uninstall_tests.exe
+```
+Gemini: after explicit integration, exercise IQ/health callback overlap
+with retune/rate event callbacks, reentrant lifecycle rejection, ordinary
+app query/control, stop and uninstall retry, no deadlock or post-shutdown
+callback. Physical scheduling and latency must be measured separately.
+
+## P0.4 milestone C: synchronized legacy metrics (2026-12-05)
+
+The API mutex did not synchronize legacy metrics writes from USB
+completion, delivery and pull-read paths. The extracted actual get_metrics
+regression returned a partial producer update (new 64-bit byte count with
+old block count) before the fix. Red log build/p0-metrics-red.log.
+This demonstrates a logical torn snapshot on host, not a measured
+hardware 64-bit torn load.
+
+Protect legacy metric updates and copies with one short per-handle SMP
+critical section. Includes byte/block/short-transfer counts, overruns,
+drops, pull consumed bytes, high-water marks, transfer counts/errors/
+timeouts, sequence, 64-bit transfer timestamp, stream start time and
+last-error pair. Snapshot counters together for metrics/stream stats/
+health; effective rate uses the snapshot, not another live counter read.
+Capture metadata copies its legacy counters under the same lock. Use
+atomic individual current frequency/rate scalars; this is not an atomic
+multi-field hardware configuration transaction. Preserve existing API
+struct layout, mixed legacy consumer-drop units and health semantics.
+No new heap path. No lock across IQ memcpy, sampling loop, queue,
+USB operation, waiting, callbacks or formatting. API/pull mutex can
+precede metrics mux; no reverse acquisition while holding metrics mux.
+
+During review also moved legacy sample extrema calculation before
+filled-queue publication, while the callback still owns the slot;
+removed an ineffective flag write after returning a rejected slot to
+free_q. This avoids reading recycled IQ storage after publication.
+Queue visibility can precede the associated metrics update; snapshots
+are coherent for each protected update, not globally transactional
+with all ring indices, progress counters or acquisition state.
+
+Host 30/30 suites, four actual query scenarios (metrics, stream stats,
+health, error), existing concurrent acquisition producer/reader fixture
+and lifecycle regressions pass. Target compile initially caught an
+incorrect .load() added to a non-atomic input stream config field;
+corrected, then final ESP-IDF 5.5.4 native build passed, app 0x61ca0
+(400544 bytes, 62% free), +880 bytes vs 765afc5. Physical critical-section
+duration, CPU cost, stack and internal memory impact are not measured.
+Logs build/p0-metrics-red.log, build/p0-metrics-host-build.log,
+build/p0-metrics-host-tests.log, build/p0-metrics-idf.log. Existing
+Python venv warning remains. No hardware access.
+
+Run from the isolated checkout:
+```powershell
+cmake -S tests/host -B build/host-vs -G "Visual Studio 17 2022"
+cmake --build build/host-vs --config Debug --parallel 4
+ctest --test-dir build/host-vs -C Debug --output-on-failure | Tee-Object build/p0-metrics-host-tests.log
+& build/host-vs/Debug/esp_rtl_sdr_metrics_snapshot_tests.exe
+```
+Expect 30/30 and "actual legacy metrics, stream stats, health and error
+snapshots: 4 scenarios PASS". Build native examples/p4_retune_benchmark
+with ESP-IDF 5.5.4; no flash in this engineering session.
+
+Remaining risks: no host extraction of the complete bulk callback;
+sample-extrema ownership correction is source-reviewed/native-built,
+not independently fault-injected. Related applied/requested gain,
+bandwidth, preferred values and compound control ownership belong to
+the independent control synchronization integration. Reconcile atomic
+RF/rate scalar changes when integrating that branch. Legacy stats remain
+diagnostic, not proof of RF validity, and lifecycle owner must quiesce
+external API users before destroy. Physical tests should exercise
+concurrent queries at 240 kS/s and full supported sample rates in READ,
+CALLBACK and mixed modes, checking monotonic counters within a stream,
+no impossible 64-bit jumps, correct reset behavior, no throughput or
+reception regression, and worker busy/heap/latency against exact baseline.
+
+
+### P0 control synchronization milestone 4
+
+Reconciled callback ownership and metrics changes from 5e558ba with mailbox lifecycle fences. Focused stress and extracted retune tests passed; integrated build, fairness and full applied-state/callback qualification remain open. See implementation evidence.

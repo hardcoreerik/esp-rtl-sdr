@@ -25,7 +25,7 @@ struct esp_rtl_sdr_handle {
     bool streaming = false, ep_stall_recover = false, destroying = false;
     unsigned live_urbs = 0;
     std::atomic<bool> ctrl_inflight{false};
-    esp_rtl_sdr_state_t state = ESP_RTL_SDR_STATE_IDLE;
+    std::atomic<esp_rtl_sdr_state_t> state{ESP_RTL_SDR_STATE_IDLE};
     RtlProfileId profile = RtlProfileId::Supported;
     esp_rtl_sdr_device_info_t info{};
     esp_rtl_sdr_config_t cfg{};

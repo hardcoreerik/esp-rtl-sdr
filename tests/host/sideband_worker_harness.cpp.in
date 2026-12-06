@@ -1,4 +1,5 @@
 #include "rtl_control_mailbox.hpp"
+#include "rtl_metrics_guard.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -21,17 +22,20 @@ enum class RtlProfileId { Other,E4000 };
 struct esp_rtl_sdr_handle {
     Mailbox<std::mutex> control_mailbox;
     std::atomic<bool> streaming{true},device_gone{false},ep0_sideband_busy{false},ep_stall_recover{false},retune_busy{false};
+    std::atomic<bool> start_inflight{false},stop_inflight{false},control_configuration_certain{true};
     int state=0,last_error=0;
     bool pause_resubmit=false,bias_kept_across_stop=false,iface_claimed=true,destroying=false;
     std::atomic<bool> ctrl_inflight{false};
     uint32_t live_urbs=3,stream_start_ms=100,device_caps=ESP_RTL_SDR_CAP_BIAS_TEE;
     void *bulk_done_sem=nullptr,*dev=this,*client=this;
-    uint32_t frequency_hz=100,sample_rate_sps=2400000,preferred_frequency_hz=100,preferred_sample_rate_sps=2400000,requested_sample_rate_sps=2400000,e4000_rate_sps=0,bandwidth_requested_hz=0;
+    std::atomic<uint32_t> frequency_hz{100},sample_rate_sps{2400000};
+    uint32_t preferred_frequency_hz=100,preferred_sample_rate_sps=2400000,requested_sample_rate_sps=2400000,e4000_rate_sps=0,bandwidth_requested_hz=0;
     bool frontend_applied_valid=true,bandwidth_applied_valid=false,bias_tee_want=false,rtl_agc_want=false,tuner_auto_applied=false;
     int gain_tenth_db=0;
     esp_rtl_sdr_gain_mode_t gain_mode=ESP_RTL_SDR_GAIN_MODE_MANUAL;
     RtlProfileId profile=RtlProfileId::Other;
     struct Acq { bool configuration_certain=true; } *acquisition=nullptr;
+    std::mutex metrics_mux;
     struct { uint32_t frequency_hz{},sample_rate_sps{}; } metrics;
     struct { uint32_t retune_drain_grace_ms=800; int delivery_mode=0; esp_rtl_sdr_event_cb_t event_cb=nullptr; void* event_ctx=nullptr; } cfg;
 };
@@ -68,7 +72,7 @@ template<class... Args> static void ignore(Args&&...){}
 #define ESP_LOGI(...) ignore(__VA_ARGS__)
 #define ESP_LOGW(...) ignore(__VA_ARGS__)
 #define RTL_LOGD(...) ignore(__VA_ARGS__)
-static void acquisition_epoch(esp_rtl_sdr_handle*,int,bool ok,esp_rtl_sdr_retune_timing_t* = nullptr){if(!ok)++failed_epochs;}
+static bool acquisition_epoch(esp_rtl_sdr_handle*h,int,bool ok,esp_rtl_sdr_retune_timing_t* = nullptr){if(!ok)++failed_epochs;h->control_configuration_certain=ok;return true;}
 static int bulk_resume(esp_rtl_sdr_handle*){++resumes;return ESP_OK;}
 static void emit_after_unlock(esp_rtl_sdr_handle*,int e,const void*p,esp_rtl_sdr_event_cb_t cb,void*ctx){cb(e,p,ctx);}
 static int apply_bias_records(esp_rtl_sdr_handle*h,bool){++biases;if(bias_hook)bias_hook(h);return fail_bias?ESP_RTL_SDR_ERR_USB:ESP_OK;}
@@ -118,8 +122,8 @@ int main(){
     CHECK(h.control_mailbox.pending()==(bit(W)|bit(A)));
     width_hook=nullptr;CHECK(apply_pending_sideband_ep0(&h)==ESP_OK && last_width==200000 && h.rtl_agc_want);
     // Width following a compatible rate revision is applied; older width is reset.
-    publish(&h,R,2560000);publish(&h,W,100000);
-    CHECK(apply_pending_retune(&h,epoch)==ESP_OK && last_width==100000 && h.sample_rate_sps==2560000);
+    publish(&h,R,control_rate_value(2560100,2560000));publish(&h,W,100000);
+    CHECK(apply_pending_retune(&h,epoch)==ESP_OK && last_width==100000 && h.sample_rate_sps==2560000 && h.requested_sample_rate_sps==2560100);
     publish(&h,W,200000);publish(&h,R,2400000);
     CHECK(apply_pending_retune(&h,epoch)==ESP_OK && last_width==0 && !h.control_mailbox.pending());
     // Older bundled width failure preserves newer width.
@@ -141,7 +145,7 @@ int main(){
     // Detach during a failed bias EP0: no further GPIO or AGC operation.
     esp_rtl_sdr_handle gone;CHECK(gone.control_mailbox.open());
     drain_hook=nullptr;publish(&gone,B,1);publish(&gone,A,1);fail_bias=true;
-    bias_hook=[](esp_rtl_sdr_handle*x){x->device_gone=true;};
+    bias_hook=[](esp_rtl_sdr_handle*x){x->device_gone=true;x->control_mailbox.close();};
     const auto old_offs=offs,old_agcs=agcs;
     CHECK(apply_pending_sideband_ep0(&gone)==ESP_RTL_SDR_ERR_USB && offs==old_offs && agcs==old_agcs);
     fail_bias=false;bias_hook=nullptr;

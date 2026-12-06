@@ -60,3 +60,27 @@ bin=$(mktemp -d)
   "$bin/actual"; } 2>&1 | tee "$log"
 ```
 Repeat in a separate log with sanitizer flags above. CMake registers sideband_worker. Full CTest, API validation, whitespace checks, ESP-IDF builds and Gemini hardware qualification remain outstanding. No PR, merge, or Local MCP access.
+
+## Milestone 4 — lifecycle, metrics and callback reconciliation candidate
+
+Reconciled source changes from 765afc5 and 5e558ba without merging or modifying either upstream branch. Copied upstream callback registry, metrics guard and regression sources; adapted overlapping source and fixtures. Added guarded open, coherent mailbox view, current-batch ownership, fault/detach/uninstall invalidation, guarded start transition, epoch checks across hardware phases and suppression of invalidated retune success events. Center frequency publication uses one API admission. Rate request carries original and quantized values. Metrics RF/rate pair is guarded; applied compound reads use a nonblocking EP0 query fence. Legacy callback IQ and capture metadata carry uncertainty flag and zero RF labels when uncertain. Existing APIs remain; BUSY on applied query contention and uncertainty flag are intentional behavior changes.
+
+### New evidence (sandbox, GCC C++17)
+
+- Exact mailbox blob 1e119dd0c176dbdd73533d447f75bc3ebed80b8c, stress test blob 0cb2c7f782c5ae218a5a6fb747f227c6388f39ee. Seed 0x504f2027: 1,000,000 operations, 499,572 publications, 65,516 batches, 47,064 lifecycle transitions; zero invariant violations. Five independent threaded producers, 100,000 publications, all five final values preserved. Optimized and ASan/UBSan passed.
+- Exact extracted retune worker blob 113b6c81070f249d725686bf5ade3e6c71620df8 and fixture eee784493a3cb19770c9c0bcd2a2eb9ff2915f73. Optimized and ASan/UBSan passed: 9 drains, 6 tunes, 3 rates, 6 resumes, 7 epochs, 3 failed epochs, 6 events. Mock detach during tune invalidates epoch; no resume or success event. Original request 961000 retained with programmed 960000. These are mocks, not physical USB/HCD evidence.
+- Updated other fixtures and CMake registration; not executed as an integrated suite in this milestone. No native build, API hygiene or whole-repository whitespace result. DNS and archive access blocked in sandbox; ESP-IDF unavailable.
+
+### Reproduce (repository root)
+
+```sh
+set -o pipefail
+log="p0-validation-$(date -u +%Y%m%dT%H%M%S%NZ).log"
+{ cmake -S tests/host -B build-p0-host && cmake --build build-p0-host -j2 && ctest --test-dir build-p0-host --output-on-failure; } 2>&1 | tee "$log"
+``
+
+For focused stress, compile tests/host/test_control_lifecycle_stress.cpp with g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iprivate; repeat using -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer. Generate the retune harness with tests/scripts/generate_retune_worker_test.py and compile using the same flags. Capture distinct log files. Run API/docs checks, git diff --check and native ESP-IDF 5.5.4/6.1 compile-only builds in separate directories before hardware handoff.
+
+### Remaining closure gates
+
+Continuous-retune sideband fairness; frequency correction and HF routing threshold changes during a transaction; callback total ordering and shutdown owner contract; audit remaining legacy applied fields, raw read limitations, whole translation-unit compilation, all host regressions and full native builds. Hardware qualification including mixed controls and detach/recovery is assigned to Gemini. No claim of P0 completion or physical qualification. No local MCP access, hardware, PR, merge or upstream modification.

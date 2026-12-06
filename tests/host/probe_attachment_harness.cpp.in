@@ -1,3 +1,4 @@
+#include "rtl_control_mailbox.hpp"
 #include "esp_rtl_sdr.h"
 #include "rtl_multi.hpp"
 #include "rtl_probe_attachment.hpp"
@@ -28,6 +29,7 @@ struct DeviceCandidate {
     bool valid=false;
 };
 struct esp_rtl_sdr_handle {
+    rtl_control::Mailbox<std::mutex> control_mailbox;
     void *client=reinterpret_cast<void*>(1),*dev=nullptr,*probe_q=nullptr;
     rtl_probe::Attachment<void*> attachment;
     int attachment_mux=0;
@@ -90,8 +92,11 @@ int main(){
     esp_rtl_sdr_handle normal;init(normal,Inject::None);
     CHECK(probe_candidate(&normal,1,&c,false)&&c.valid&&opens==1&&closes==1&&claim_seen&&!normal.dev&&!normal.attachment.temporary&&!rtl_claim_count(&s_usb_session.claims));
     CHECK(probe_candidate(&normal,1,&c,true)&&normal.dev==dongle&&normal.attachment.active==dongle&&rtl_claim_count(&s_usb_session.claims)==1);
-    gone(&normal,other);CHECK(!normal.device_gone&&!interrupts);
-    gone(&normal,dongle);CHECK(normal.device_gone&&interrupts==1);
+    const auto generation=normal.control_mailbox.open();
+    CHECK(generation && normal.control_mailbox.publish(generation,rtl_control::Kind::Frequency,100));
+    gone(&normal,other);CHECK(!normal.device_gone&&!interrupts&&normal.control_mailbox.epoch()==generation);
+    gone(&normal,dongle);CHECK(normal.device_gone&&interrupts==1&&!normal.control_mailbox.epoch()&&!normal.control_mailbox.pending());
+    CHECK(!normal.control_mailbox.publish(generation,rtl_control::Kind::Frequency,200));
     CHECK(!probe_candidate(&normal,1,&c,true)&&opens==2);
     esp_rtl_sdr_handle early;init(early,Inject::GoneInOpen);
     CHECK(!probe_candidate(&early,1,&c,true)&&!early.dev&&!early.device_gone&&closes==1&&!identifies&&!rtl_claim_count(&s_usb_session.claims));

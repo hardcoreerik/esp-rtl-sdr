@@ -261,3 +261,6 @@ smaller (139264 versus245760bytes), so buffering-margin qualification remains.
 ## 0.9.4 release boundary
 
 E4000 gains and hardware offset are implemented; startup gain-history correction passed one fixed-14 dB raw restart pair (0.088 dB difference versus prior ~1.85 dB). Broader gain/AUTO serial smoke timed out; RF calibration and serial reliability remain open. Installed-device control reads now use the disconnect-safe mutex path. No SDK HAL patch is included or applied. Maintainer explicitly requested version/tag v0.9.4 despite the additive pre-1.0 API.
+
+## Unreleased P0 research candidate (2026-12-05)
+Host qualification: Windows and GCC Linux 35/35 CTest, 1M stress, 37930 mocked trace checks; ESP-IDF 5.5.4 benchmark compile/link passed. IDF 6.1 and physical acceptance outstanding. No released firmware or measured RF/throughput improvement is claimed. See HANDOFF.md and docs/research/P0_CONTROL_SYNCHRONIZATION_IMPLEMENTATION.md.

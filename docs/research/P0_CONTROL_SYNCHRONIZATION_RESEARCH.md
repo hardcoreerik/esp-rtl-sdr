@@ -24,3 +24,26 @@ Fixed seven-slot latest-value mailbox with unique revision for each accepted pub
 
 ## Remaining work
 Review remaining listed third-party drivers and repository documentation, actual callback and lifecycle paths, attach/stop/fault admission, target portMUX adapter, synchronous return semantics, applied metadata, and source-extracted harnesses. Do not mistake mailbox tests for production-driver regressions. No third-party code copied.
+
+## Integrated design conclusion (milestone 5)
+The earlier seven-slot prototype is superseded by an eight-slot mailbox
+including PPM. R1-R9 design conclusions: generation-scoped admission;
+monotonic revision ownership even for equal values; coherent snapshots;
+single EP0 owner; revision-specific retirement/cancellation; explicit
+desired versus applied/uncertain metadata; stop/fault/detach invalidation;
+callback completion fence without lock-held callback; bounded compatible
+sideband service on successful retunes. HF routing is captured separately
+as a preference, not an asynchronous hardware command. See implementation
+milestones for actual worker tests and unresolved hardware gates.
+Additional primary references (moving source branches are not pinned):
+ESP-IDF 5.5.4 USB Host API
+https://docs.espressif.com/projects/esp-idf/en/v5.5.4/esp32p4/api-reference/peripherals/usb_host.html
+requires short nonblocking event callbacks and supports task-owned USB work.
+librtlsdr source https://github.com/osmocom/rtl-sdr/blob/master/src/librtlsdr.c
+offers synchronous configuration and asynchronous sample delivery; its API
+alone is not evidence of cross-thread configuration atomicity.
+Zephyr workqueue documentation https://docs.zephyrproject.org/latest/kernel/services/threads/workqueue.html
+distinguishes queued, running and canceling work, supporting explicit ownership
+rather than a single pending boolean. No third-party code copied; comparison
+is scoped to documented ownership and API patterns, not a comprehensive
+benchmark of every SDR stack. Host mocks do not prove target timing.

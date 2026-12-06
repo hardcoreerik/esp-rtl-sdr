@@ -36,6 +36,10 @@ def extract(source, name):
 
 
 HARNESS = r'''
+#include <atomic>
+#include <mutex>
+#include <new>
+#include "rtl_control_mailbox.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -74,8 +78,11 @@ struct esp_rtl_sdr_handle {
     uint32_t device_caps = 0;
     bool streaming = false, pause_resubmit = false;
     esp_err_t last_error = ESP_OK;
-    uint32_t frequency_hz = 99100000, preferred_frequency_hz = 99100000;
-    int32_t freq_correction_ppm = 0;
+    std::atomic<uint32_t> frequency_hz{99100000}, preferred_frequency_hz{99100000};
+    rtl_control::Mailbox<std::mutex> control_mailbox;
+    std::atomic<bool> control_configuration_certain{true}, ep0_sideband_busy{false};
+    bool destroying=false, stop_inflight=false, start_inflight=false;
+    std::atomic<int32_t> freq_correction_ppm{0};
     uint32_t last_pll_if_hz = 0, last_lo_hz = 0;
     bool e4000_offset_requested = false;
     uint32_t e4000_rate_sps = 2400000, e4000_offset_applied_hz = 0;
@@ -203,7 +210,7 @@ int main() {
     for (auto profile : {RtlProfileId::BlogV4, RtlProfileId::BlogV3,
                          RtlProfileId::BlogV4L, RtlProfileId::NooelecSmartV5,
                          RtlProfileId::E4000}) {
-        h = {}; h.profile = profile;
+        h.~esp_rtl_sdr_handle(); new (&h) esp_rtl_sdr_handle{}; h.profile = profile;
         h.device_caps = rtl_profile_device_capabilities(profile);
         wire.clear();
         CHECK(actual_start_restore(&h) == ESP_OK);
@@ -220,7 +227,7 @@ int main() {
         CHECK(h.rtl_agc_want); // failed restore must not silently rewrite the request
         fail_all_transfers = false;
     }
-    h = {};
+    h.~esp_rtl_sdr_handle(); new (&h) esp_rtl_sdr_handle{};
     CHECK(run_v3_tuner_reinit(&h) == ESP_OK);
     gain(0x83, 0x75, 0xf0); CHECK(last_tuner(10) == 0xd3 && last_tuner(11) == 0x6b);
     CHECK(h.tuner_reg05_low_bits == 3 && h.tuner_reg07 == 0x75);
@@ -229,7 +236,7 @@ int main() {
     CHECK(run_profile_tune(&h, 100100000, 99100000) == ESP_OK); CHECK(last_tuner(12) == 0xf0);
     // Each captured gain survives a native retune and a Q -> native reinit.
     for (const auto &step : kR820T2GainSteps) {
-        h = {}; wire.clear(); h.gain_mode = ESP_RTL_SDR_GAIN_MODE_MANUAL; h.gain_tenth_db = step.tenth_db;
+        h.~esp_rtl_sdr_handle(); new (&h) esp_rtl_sdr_handle{}; wire.clear(); h.gain_mode = ESP_RTL_SDR_GAIN_MODE_MANUAL; h.gain_tenth_db = step.tenth_db;
         CHECK(apply_gain_records(&h, step.tenth_db, &h.gain_tenth_db) == ESP_OK);
         CHECK(wire.size() == 3); gain(step.reg05, step.reg07, 0x68);
         CHECK(wire[0].data[0] == 5 && wire[1].data[0] == 7 && wire[2].data[0] == 12);
@@ -263,7 +270,7 @@ int main() {
     // The tuner reinit must not write gain itself: the I2C repeater is only switched back on after
     // it, and a gain write inside it is STALLed on hardware, so every start after a manual gain failed.
     // The restore runs separately, once the repeater is on.
-    h = {}; wire.clear(); h.gain_mode = ESP_RTL_SDR_GAIN_MODE_MANUAL; h.gain_tenth_db = 496;
+    h.~esp_rtl_sdr_handle(); new (&h) esp_rtl_sdr_handle{}; wire.clear(); h.gain_mode = ESP_RTL_SDR_GAIN_MODE_MANUAL; h.gain_tenth_db = 496;
     CHECK(run_v3_tuner_reinit(&h) == ESP_OK); gain(0x83, 0x75, 0xf0);
     wire.clear(); CHECK(run_nooelec_gain_restore(&h) == ESP_OK); gain(0x9f, 0x6e, 0x68);
     // A Q retune can cancel queued MANUAL while the old AUTO-applied flag remains.
@@ -281,19 +288,19 @@ int main() {
         {584730000, 0x20, 0x68, 0x00},  {915000000, 0x20, 0x68, 0x00},  {1090000000, 0x20, 0x68, 0x00},
     };
     for (const auto &c : kBandCases) {
-        h = {}; wire.clear();
+        h.~esp_rtl_sdr_handle(); new (&h) esp_rtl_sdr_handle{}; wire.clear();
         CHECK(run_profile_tune(&h, c.rf, 0) == ESP_OK);
         CHECK(last_tuner(0x17) == c.r17); CHECK(last_tuner(0x1a) == c.r1a); CHECK(last_tuner(0x1b) == c.r1b);
     }
     // The mid-tune PLL write to 1a (0x22) keeps its autotune bit and only takes the mux bits: 0x22 at 433.92 MHz becomes 0x61.
-    h = {}; wire.clear();
+    h.~esp_rtl_sdr_handle(); new (&h) esp_rtl_sdr_handle{}; wire.clear();
     CHECK(run_profile_tune(&h, 433920000, 0) == ESP_OK);
     bool pll_1a_seen = false;
     for (const auto &r : wire)
         if (r.request_type == 0x40 && r.index == 0x0610 && r.length == 2 && r.data[0] == 0x1a && r.data[1] == 0x61)
             pll_1a_seen = true;
     CHECK(pll_1a_seen);
-    h = {}; h.profile=RtlProfileId::E4000; wire.clear();
+    h.~esp_rtl_sdr_handle(); new (&h) esp_rtl_sdr_handle{}; h.profile=RtlProfileId::E4000; wire.clear();
     // First-party XTR capture: frames 2185/2187, 2191/2193, 2195/2199.
     for (bool enabled : {false, true, false}) {
         wire.clear();
@@ -362,7 +369,7 @@ int main() {
     CHECK(e4000_registers[0x16]==0x81 && e4000_registers[0x17]==0xd2);
     CHECK(e4000_registers[0x1a]==0x59 && e4000_registers[0x20]==0xa1);
     // E4000 alone enables both ADCs and zero-IF before clearing the NCO.
-    h = {}; h.profile = RtlProfileId::E4000; wire.clear();
+    h.~esp_rtl_sdr_handle(); new (&h) esp_rtl_sdr_handle{}; h.profile = RtlProfileId::E4000; wire.clear();
     CHECK(run_e4000_set_zero_if(&h) == ESP_OK);
     const uint16_t zero_if_regs[] = {0xb120, 0x0820, 0x1920, 0x1a20, 0x1b20};
     const uint16_t zero_if_pages[] = {0x0011, 0x0010, 0x0011, 0x0011, 0x0011};
@@ -505,7 +512,8 @@ int main() {
 
 def build_harness(source):
     functions = [extract(source, name) for name in FUNCTIONS]
-    code = HARNESS.replace("// ACTUAL_DRIVER_FUNCTIONS", "\n".join(
+    guard = re.search(r"^class ControlQueryGuard \{.*?^};", source, re.MULTILINE | re.DOTALL).group(0)
+    code = HARNESS.replace("// ACTUAL_DRIVER_FUNCTIONS", guard + "\n" + "\n".join(
         declaration for declaration, _ in functions) + "\n" + "\n".join(
         definition for _, definition in functions))
     # Execute the actual start() fragment after frontend setup, before the first

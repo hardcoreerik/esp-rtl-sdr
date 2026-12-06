@@ -9,6 +9,7 @@
 #define ESP_LOGW(...) ((void)0)
 #define pdTRUE 1
 struct esp_rtl_sdr_handle {
+    std::atomic<bool> retune_busy{false};
     rtl_control::Mailbox<std::mutex> control_mailbox;
     std::mutex metrics_mux;
     std::atomic<bool> ep0_sideband_busy{false},ctrl_inflight{false},start_inflight{false},stop_inflight{false};
@@ -56,6 +57,9 @@ static void clear(esp_rtl_sdr_handle&h){
 }
 int main(){
     esp_rtl_sdr_handle h;
+    clear(h);h.retune_busy=true;
+    CHECK(stop_stream_internal(&h,1000,false)==ESP_RTL_SDR_ERR_BUSY && h.streaming && !h.ep0_sideband_busy && h.control_mailbox.epoch());
+    h.retune_busy=false;
     clear(h);drain_ok=false;
     CHECK(stop_stream_internal(&h,1000,false)==ESP_RTL_SDR_ERR_TIMEOUT && h.state==ESP_RTL_SDR_STATE_FAULT && h.live_urbs==2 && h.iface_claimed && !released && !freed && !ring_reset);
     CHECK(!h.control_mailbox.pending() && !h.control_mailbox.epoch());

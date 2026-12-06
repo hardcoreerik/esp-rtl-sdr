@@ -34,6 +34,7 @@ static bool stall_workers, lock_ok = true;
 static unsigned ticks;
 struct AcquisitionRuntime { uint64_t metadata_drop_bytes=0; };
 struct esp_rtl_sdr_handle {
+    std::atomic<bool> retune_busy{false};
     rtl_control::Mailbox<std::mutex> control_mailbox;
     AcquisitionRuntime *acquisition = nullptr;
     unsigned magic = kHandleMagic;

@@ -18,9 +18,10 @@ static TickType_t ticks,natural_done,flush_done,error_at,detach_at;
 static unsigned calls,interrupts;
 static bool flushed,flush_fail;
 static esp_rtl_sdr_handle *active;
-#define RTL_LOGW(...) ((void)0)
-#define RTL_LOGE(...) ((void)0)
-#define RTL_LOGD(...) ((void)0)
+template<class... Args> static void ignore_log(Args&&...) {}
+#define RTL_LOGW(...) ignore_log(__VA_ARGS__)
+#define RTL_LOGE(...) ignore_log(__VA_ARGS__)
+#define RTL_LOGD(...) ignore_log(__VA_ARGS__)
 #define pdMS_TO_TICKS(x) (x)
 static TickType_t xTaskGetTickCount(){return ticks;}
 static void vTaskDelay(TickType_t ms){

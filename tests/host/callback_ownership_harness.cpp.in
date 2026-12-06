@@ -23,7 +23,7 @@ struct esp_rtl_sdr_handle {
 };
 static thread_local int identity;
 static TaskHandle_t xTaskGetCurrentTaskHandle(){return &identity;}
-static bool handle_live(const esp_rtl_sdr_handle*h){return h!=nullptr;}
+[[maybe_unused]] static bool handle_live(const esp_rtl_sdr_handle*h){return h!=nullptr;}
 // ACTUAL_CALLBACK
 static std::atomic<unsigned> checks{0};
 #define CHECK(x) do{++checks;if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);std::fflush(stdout);std::exit(1);}}while(0)

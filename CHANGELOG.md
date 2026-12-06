@@ -1,6 +1,9 @@
 # Changelog — esp-rtl-sdr
 
 ## Research candidate (unreleased; not hardware-qualified)
+## P0 research milestone 5 (unreleased)
+- Bound compatible sideband service during successful retunes, fence retune event pairs, independently own PPM revisions, capture HF route preference, and preserve rate uncertainty after partial writes. Integrated host and ESP-IDF 5.5.4 build gates passed; IDF 6.1 and hardware gates pending.
+
 
 - P0 lifecycle epoch fences, coherent requested views, requested/exact rate preservation, callback ownership and guarded metrics reconciliation, uncertainty signaling and nonblocking applied queries. Full integrated qualification remains open.
 

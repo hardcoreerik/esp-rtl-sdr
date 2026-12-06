@@ -22,7 +22,8 @@ struct esp_rtl_sdr_handle {
     mutable ObservedMutex metrics_mux;
     esp_rtl_sdr_metrics_t metrics{};
     std::atomic<uint32_t> frequency_hz{453000000},sample_rate_sps{240000};
-    uint32_t stream_start_ms=1,preferred_sample_rate_sps=240000;
+    uint32_t stream_start_ms=1;
+    std::atomic<uint32_t> preferred_sample_rate_sps{240000};
     uint32_t usb_xfer_count=0,usb_xfer_errors=0,usb_timeouts=0,queue_high_water=0;
     int64_t last_xfer_timestamp_us=0;
     uint8_t logical_index=1;

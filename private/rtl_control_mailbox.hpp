@@ -6,7 +6,7 @@
 #include <type_traits>
 
 namespace rtl_control {
-enum class Kind : unsigned { Frequency, Rate, Gain, GainMode, Bias, RtlAgc, Bandwidth, Count };
+enum class Kind : unsigned { Frequency, Rate, Gain, GainMode, Bias, RtlAgc, Bandwidth, Ppm, Count };
 constexpr unsigned count = static_cast<unsigned>(Kind::Count);
 constexpr uint32_t bit(Kind k) { return uint32_t{1} << static_cast<unsigned>(k); }
 constexpr uint32_t all = (uint32_t{1} << count) - 1;

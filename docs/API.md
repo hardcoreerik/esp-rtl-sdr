@@ -298,3 +298,17 @@ Discovery-only identification reserves the USB address until its SDK handle clos
 ### P0 lifecycle and query candidate (not qualified)
 
 Fault, observed detach and uninstall close the current mailbox generation; stale completions cannot acknowledge newer work. Start opens admission only after the STARTING-to-STREAMING transition and a guarded lifecycle predicate. Live rate requests preserve original and quantized values separately. Requested getters remain shadows, not hardware readback. Applied compound queries may return ESP_RTL_SDR_ERR_BUSY while an EP0 operation owns the control path; retry outside callbacks. Legacy callback IQ with uncertain configuration carries ESP_RTL_SDR_IQ_FLAG_CONTROL_UNCERTAIN and zero frequency_hz; capture metadata likewise marks uncertainty. Consumers must reject uncertain RF labels. Untagged raw reads cannot convey that metadata. Callback ownership permits overlapping callback invocations; external owners must quiesce API users before destroying a handle. Callback total ordering and hardware verification remain open.
+
+### P0 integrated research candidate (unreleased)
+The revision mailbox has eight live control slots including PPM. PPM updates
+are accepted independently of RF frequency and captured by the retune owner.
+HF direct threshold is a requested preference, captured at start/retune;
+its getter is not hardware readback. Compatible captured sideband work is
+serviced before resume in a successful retune window; new publications wait
+for another window. A failed rate write remains uncertain after an RF-only
+success; reprogram rate successfully before trusting rate metadata.
+RATE_CHANGED/RETUNED completion ownership persists through callbacks, with
+EP0 released. Stop may return BUSY during that completion, and must be
+retried outside callbacks. Unrelated events are not globally ordered.
+Host and IDF 5.5.4 compile gates passed; IDF 6.1 and physical qualification
+are still outstanding. Acceptance is not proof of applied configuration.

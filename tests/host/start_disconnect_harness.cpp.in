@@ -13,6 +13,9 @@
 #define ESP_LOGI(...) ((void)0)
 enum class RtlProfileId { Unknown, Supported };
 struct esp_rtl_sdr_handle {
+    std::atomic<bool> retune_busy{false};
+    std::atomic<uint32_t> hf_direct_min_hz{0},hf_direct_requested_min_hz{0};
+    bool rate_configuration_certain=false;
     rtl_control::Mailbox<std::mutex> control_mailbox;
     std::atomic<bool> device_gone{false}, start_inflight{false},stop_inflight{false};
     std::atomic<bool> ep0_sideband_busy{false};

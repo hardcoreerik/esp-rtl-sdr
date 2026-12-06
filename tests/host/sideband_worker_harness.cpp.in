@@ -6,7 +6,7 @@
 #include <mutex>
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); std::abort(); } } while (0)
 using esp_err_t=int;
-constexpr int ESP_OK=0, ESP_RTL_SDR_ERR_NOT_STREAMING=1, ESP_RTL_SDR_ERR_USB=2, ESP_RTL_SDR_ERR_TIMEOUT=3, ESP_RTL_SDR_ERR_FAULT=4, ESP_RTL_SDR_ERR_UNSUPPORTED=5;
+constexpr int ESP_OK=0, ESP_RTL_SDR_ERR_NOT_STREAMING=1, ESP_RTL_SDR_ERR_USB=2, ESP_RTL_SDR_ERR_TIMEOUT=3, ESP_RTL_SDR_ERR_FAULT=4, ESP_RTL_SDR_ERR_UNSUPPORTED=5, ESP_RTL_SDR_ERR_BUSY=6;
 constexpr int ESP_RTL_SDR_STATE_FAULT=1, ESP_RTL_SDR_ACQ_CONTROL_FAILED=2, ESP_RTL_SDR_ACQ_RETUNE=3, ESP_RTL_SDR_ACQ_CONTROL=4;
 constexpr int ESP_RTL_SDR_EVT_RATE_CHANGED=4, ESP_RTL_SDR_EVT_RETUNED=5, ESP_RTL_SDR_EVT_STOPPED=6;
 constexpr int ESP_RTL_SDR_STATE_STREAMING=0, ESP_RTL_SDR_STATE_STOPPING=2, ESP_RTL_SDR_STATE_IDLE=3;
@@ -23,6 +23,7 @@ struct esp_rtl_sdr_handle {
     Mailbox<std::mutex> control_mailbox;
     std::atomic<bool> streaming{true},device_gone{false},ep0_sideband_busy{false},ep_stall_recover{false},retune_busy{false};
     std::atomic<bool> start_inflight{false},stop_inflight{false},control_configuration_certain{true};
+    bool rate_configuration_certain=true;
     int state=0,last_error=0;
     bool pause_resubmit=false,bias_kept_across_stop=false,iface_claimed=true,destroying=false;
     std::atomic<bool> ctrl_inflight{false};
@@ -31,6 +32,8 @@ struct esp_rtl_sdr_handle {
     std::atomic<uint32_t> frequency_hz{100},sample_rate_sps{2400000};
     uint32_t preferred_frequency_hz=100,preferred_sample_rate_sps=2400000,requested_sample_rate_sps=2400000,e4000_rate_sps=0,bandwidth_requested_hz=0;
     bool frontend_applied_valid=true,bandwidth_applied_valid=false,bias_tee_want=false,rtl_agc_want=false,tuner_auto_applied=false;
+    std::atomic<int32_t> freq_correction_ppm{0};
+    std::atomic<uint32_t> hf_direct_min_hz{0},hf_direct_requested_min_hz{0};
     int gain_tenth_db=0;
     esp_rtl_sdr_gain_mode_t gain_mode=ESP_RTL_SDR_GAIN_MODE_MANUAL;
     RtlProfileId profile=RtlProfileId::Other;
@@ -136,8 +139,19 @@ int main(){
     publish(&h,G,100,bit(M));publish(&h,F,10);
     tune_hook=[](esp_rtl_sdr_handle*x){publish(x,F,400);publish(x,G,300,bit(M));};
     CHECK(apply_pending_retune(&h,epoch)==ESP_OK && h.frequency_hz==10 && h.control_mailbox.pending()==(bit(F)|bit(G)));
-    tune_hook=nullptr;CHECK(apply_pending_retune(&h,epoch)==ESP_OK && h.frequency_hz==400 && h.control_mailbox.pending()==bit(G));
-    CHECK(apply_pending_sideband_ep0(&h)==ESP_OK && h.gain_tenth_db==300);
+    tune_hook=nullptr;CHECK(apply_pending_retune(&h,epoch)==ESP_OK && h.frequency_hz==400 && !h.control_mailbox.pending() && h.gain_tenth_db==300);
+    // Continuous scanner requests must not starve already-captured sideband work.
+    esp_rtl_sdr_handle scanner;const auto scan_epoch=scanner.control_mailbox.open();CHECK(scan_epoch);
+    publish(&scanner,F,10);publish(&scanner,G,350,bit(M));publish(&scanner,A,1);
+    tune_hook=[](esp_rtl_sdr_handle*x){publish(x,F,100);};
+    // First direct-Q hop rejects incompatible captured gain; independent AGC must still apply.
+    CHECK(apply_pending_retune(&scanner,scan_epoch)==ESP_OK && scanner.rtl_agc_want);
+    CHECK(scanner.control_mailbox.pending()==bit(F));
+    publish(&scanner,G,300,bit(M));
+    width_hook=[](esp_rtl_sdr_handle*x){publish(x,F,100);};
+    CHECK(apply_pending_retune(&scanner,scan_epoch)==ESP_OK && scanner.gain_tenth_db==300);
+    CHECK(scanner.control_mailbox.pending()==bit(F));
+    tune_hook=nullptr;width_hook=nullptr;
     // Detach during drain: do not issue sideband EP0; close destroys requested shadow.
     publish(&h,B,1); const auto bc=biases;drain_hook=[](esp_rtl_sdr_handle*x){x->device_gone=true;};
     CHECK(apply_pending_sideband_ep0(&h)==ESP_RTL_SDR_ERR_NOT_STREAMING && biases==bc);

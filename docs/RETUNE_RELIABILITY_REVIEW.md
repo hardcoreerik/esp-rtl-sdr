@@ -466,3 +466,6 @@ reception regression, and worker busy/heap/latency against exact baseline.
 ### P0 control synchronization milestone 4
 
 Reconciled callback ownership and metrics changes from 5e558ba with mailbox lifecycle fences. Focused stress and extracted retune tests passed; integrated build, fairness and full applied-state/callback qualification remain open. See implementation evidence.
+
+## P0 integrated candidate
+See docs/research/P0_CONTROL_SYNCHRONIZATION_IMPLEMENTATION.md milestone 5 and HANDOFF.md. Both full host suites and 5.5.4 native build pass; 6.1 and physical qualification remain open. No new measured retune latency.

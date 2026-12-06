@@ -84,3 +84,27 @@ For focused stress, compile tests/host/test_control_lifecycle_stress.cpp with g+
 ### Remaining closure gates
 
 Continuous-retune sideband fairness; frequency correction and HF routing threshold changes during a transaction; callback total ordering and shutdown owner contract; audit remaining legacy applied fields, raw read limitations, whole translation-unit compilation, all host regressions and full native builds. Hardware qualification including mixed controls and detach/recovery is assigned to Gemini. No claim of P0 completion or physical qualification. No local MCP access, hardware, PR, merge or upstream modification.
+
+## Milestone 5 - integrated candidate, local MCP authorized
+
+Base d68e127dcb828ad46fd2723daba8e4505d7c7d2c. The independent clone at
+F:/tmp/esp-rtl-sdr-p0-chatgpt-20261205 was used only after maintainer authorization.
+No device access, flashing, SDK modification, upstream merge or other agent worktree changes.
+
+### Changes
+- Service captured compatible sideband controls within the successful RF retune's existing drained EP0 window, before FIFO reset/resume. Frequency and rate retain priority; incompatible captured gain controls are canceled by revision. Newer publications remain pending. This prevents starvation under continuing successful retunes, not during perpetual RF failures.
+- Preserve retune owner until RATE_CHANGED/RETUNED callbacks finish, but release EP0 before invoking callbacks. Later retune/sideband work cannot overtake that pair. Stop returns BUSY while a retune callback owns completion; reset/uninstall/detach retirement also honor the fence. This is not a total order across unrelated callback types.
+- PPM uses an eighth independent mailbox slot; it does not overwrite pending frequency. HF route threshold is a requested preference captured at start/retune, not changed midway through programming. Getter reports requested threshold; route preview may still reflect the active route. Preferred frequency/rate and captured PPM/threshold use atomics; apply_need requires idle admission.
+- A failed rate write leaves rate certainty false. A later RF-only success cannot certify that rate; a successful rate reprogram is required. Live-rate no-op requires certainty and matching original/exact rate.
+- No USB transfer geometry or tuner register tables changed. Fix host mock logging and trace fixture for new ownership types; extract actual query guard in trace test.
+
+### Evidence (2026-12-05 local PST / 2026-12-06 UTC)
+- Red then green actual source-extracted worker tests: p0-fairness-red-test.log / p0-fairness-green-test.log; p0-event-order-red-test.log / p0-event-order-green-test2.log; p0-ppm-red-test.log / p0-final-ctest.log.
+- MSVC full CTest: 35/35, 0 failed (p0-final-ctest.log). WSL GCC 13.3, -Wall -Wextra -Werror: 35/35, 0 failed (p0-linux-validation-retry3.log). Later trace-only fixture changes do not change CTest sources.
+- p0-final-stress.log: seed 0x504f2027, 1,000,000 operations, 499842 publications, 67240 batches, 47061 lifecycle transitions, zero invariant violations; 100000 concurrent publications, five final values preserved. Host mailbox size 368 bytes (not target size).
+- p0-final-retune-worker.log: drains 16, tunes 12, rates 6, resumes 13, epochs 14, injected failed epochs 5, events 9; PASS. These are mocks, not USB/RF measurements.
+- p0-hygiene-final.log: API_DOCS_OK ver=0.9.6 symbols=126, TRUTH_HYGIENE_OK, 7 API checker unit tests, Nooelec runtime trace 37930 checks / 0 failed. Truth script needed an LF-only temporary copy on Windows checkout.
+- Native ESP-IDF v5.5.4-dirty installed SDK, actual benchmark production translation unit: compile/link PASS, binary 0x63670 (407152 bytes), 61% app partition free (p0-idf-5.5.4-final-candidate.log). SDK was not modified. Later edits affect tests/docs only. ESP-IDF 6.1 environment Python exits 103 under MCP account; not built. Previous milestone ASan/UBSan results are not final-candidate sanitizer evidence.
+- Physical qualification remains outstanding: Gemini owns radio access. No new throughput, retune latency, RF validity, target stack usage or long soak claim. Earlier baseline is not candidate evidence.
+
+See HANDOFF.md for reproduction and remaining acceptance gates.

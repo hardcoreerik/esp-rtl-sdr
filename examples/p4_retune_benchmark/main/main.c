@@ -65,9 +65,9 @@ static void run(unsigned rate, unsigned size, unsigned count, unsigned fa, unsig
         const int64_t returned=esp_timer_get_time();
         int64_t first=-1, witness=-1, guard=-1;
         esp_rtl_sdr_retune_timing_t timing={0};
-        unsigned stale=0, invalid=0;
+        unsigned stale=0, invalid=0, recovery_blocks=0;
         double score=0, rival=0;
-        uint64_t next_epoch=0, next_generation=0;
+        uint64_t next_epoch=0, next_generation=0, recovery_epoch=0;
         deadline=returned+2000000;
         while (e==ESP_OK && esp_timer_get_time()<deadline) {
             esp_rtl_sdr_sample_meta_t m; esp_rtl_sdr_sample_meta_default(&m);
@@ -77,6 +77,14 @@ static void run(unsigned rate, unsigned size, unsigned count, unsigned fa, unsig
             if (re==ESP_RTL_SDR_ERR_TIMEOUT) continue;
             if (re!=ESP_OK) { e=re; break; }
             if (m.epoch<=epoch) { stale++; continue; }
+            // USB recovery can open an epoch on the previous channel before the queued hop.
+            if (m.tuning_generation==generation && m.center_frequency_hz==(hop%2?b:a) &&
+                ((m.flags & ESP_RTL_SDR_ACQ_RECOVERY) || m.epoch==recovery_epoch) &&
+                !(m.flags & (ESP_RTL_SDR_ACQ_CONTROL_FAILED|ESP_RTL_SDR_ACQ_DISCONNECTED))) {
+                recovery_epoch=m.epoch;
+                recovery_blocks++;
+                continue;
+            }
             if (m.center_frequency_hz!=target || m.tuning_generation!=generation+1 || !n || n%2 || m.sample_count!=n/2 ||
                 (m.flags & (ESP_RTL_SDR_ACQ_CONTROL_FAILED|ESP_RTL_SDR_ACQ_USB_ERROR|ESP_RTL_SDR_ACQ_DISCONNECTED))) {
                 invalid++; continue;
@@ -100,8 +108,8 @@ static void run(unsigned rate, unsigned size, unsigned count, unsigned fa, unsig
             timing.fifo_done_us>=timing.frontend_done_us && timing.resume_requested_us>=timing.fifo_done_us &&
             timing.first_observed_us>=timing.resume_requested_us;
         bool ok=e==ESP_OK && first>=0 && invalid==0 && timing_ok && (!guard_us || guard>=0) && (!rf || witness>=0);
-        printf("BENCH HOP i=%u target=%" PRIu32 " epoch=%" PRIu64 " control_us=%" PRId64 " metadata_us=%" PRId64 " rf_us=%" PRId64 " guard_passed_us=%" PRId64 " generation=%" PRIu64 " stale=%u invalid=%u score=%.4f rival=%.4f error=%d ok=%d\n",
-               hop,target,next_epoch,returned-start,first,witness,guard,next_generation,stale,invalid,score,rival,(int)e,ok);
+        printf("BENCH HOP i=%u target=%" PRIu32 " epoch=%" PRIu64 " control_us=%" PRId64 " metadata_us=%" PRId64 " rf_us=%" PRId64 " guard_passed_us=%" PRId64 " generation=%" PRIu64 " stale=%u invalid=%u recovery_blocks=%u score=%.4f rival=%.4f error=%d ok=%d\n",
+               hop,target,next_epoch,returned-start,first,witness,guard,next_generation,stale,invalid,recovery_blocks,score,rival,(int)e,ok);
         printf("BENCH PHASE i=%u apply=%" PRId64 " drained=%" PRId64 " tuner=%" PRId64 " frontend=%" PRId64 " fifo=%" PRId64 " resume_requested=%" PRId64 " first_observed=%" PRId64 " combined=%d ok=%d\n",
             hop,timing.apply_started_us,timing.transfers_drained_us,timing.tuner_done_us,timing.frontend_done_us,timing.fifo_done_us,timing.resume_requested_us,timing.first_observed_us,timing.combined_bandwidth,timing_ok);
         if (!ok) { failures++; break; }

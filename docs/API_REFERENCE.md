@@ -976,7 +976,7 @@ In-stream LO change. **Drains bulk URBs → EP0 tune → resubmit.** Never EP0 w
 
 | Caller | Behavior |
 |---|---|
-| App task | Applies on calling task; may block briefly while URBs drain |
+| App task | Normally applies on the calling task. If endpoint recovery interrupts drain, the request stays queued for the delivery task. Observe EVT_RETUNED or matching acquisition metadata for completion. |
 | Event callback | **Queues** only; returns `ESP_OK`; delivery task applies later; emits `EVT_RETUNED` |
 | Coalescing | Newer pending retune replaces target LO |
 

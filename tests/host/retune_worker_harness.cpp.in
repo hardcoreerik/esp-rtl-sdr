@@ -114,6 +114,16 @@ int main(){
     CHECK(apply_pending_retune(&h,epoch)==ESP_RTL_SDR_ERR_USB && h.frequency_hz==300 && h.control_mailbox.peek(F).value==500 && failed_epochs==1);
     tune_publish=0; fail_tune=false; drain_ok=false;
     CHECK(apply_pending_retune(&h,epoch)==ESP_RTL_SDR_ERR_TIMEOUT && h.control_mailbox.peek(F).value==500 && !h.ep0_sideband_busy);
+    // A bulk error can arrive after the worker starts its natural drain.
+    const auto before_recovery = h.control_mailbox.peek(F).revision;
+    const int before_tunes = tunes;
+    drain_hook=[](esp_rtl_sdr_handle*x){x->ep_stall_recover=true;};
+    CHECK(apply_pending_retune(&h,epoch)==ESP_OK);
+    CHECK(!h.retune_busy && !h.ep0_sideband_busy && tunes==before_tunes);
+    CHECK(h.control_mailbox.peek(F).revision==before_recovery);
+    drain_hook=nullptr;
+    CHECK(apply_pending_retune(&h,epoch)==ESP_OK && tunes==before_tunes);
+    h.ep_stall_recover=false;
     drain_ok=true; publish(&h,R,control_rate_value(961000,960000)); rate_publish=240000;
     CHECK(apply_pending_retune(&h,epoch)==ESP_OK && tuned==500 && h.sample_rate_sps==960000 && h.requested_sample_rate_sps==961000 && h.control_mailbox.pending()==rtl_control::bit(R));
     rate_publish=0;

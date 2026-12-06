@@ -51,3 +51,14 @@ ESP-IDF v6.1 and GCC 15.2.0 compiled and linked the benchmark, exit 0. The image
     idf.py -C examples/p4_retune_benchmark -B build-final-idf61 -DIDF_TARGET=esp32p4 build
 
 Truth hygiene passed at version 0.9.6. Gitleaks 8.30.1 passed the firmware revision. The 5.5.4 SDK base commit is 735507283d5b2f9fb363a1901172dbd9e847945d. The physical test owner should use the 5.5.4 image for the baseline comparison. Integration requires final device evidence and maintainer approval.
+
+
+## COM17 hardware baseline and recovery candidate
+
+The bac26fa USB-Serial-JTAG image 2CC2D69AB3D9750BB13B12F34A4C9F7B558ABE4B4F3528DE6420950B643C5BBB passed 10 and 100 hops after reset, then failed at zero-based hop 764 in the 10,000-hop run. Raw transcript: F:/Ai/OrcSDR-Temp/p0-qual-2026-12-05/p0-base10000-240k-16k4.log. Blog V4L, 240 kS/s, four 16 KiB transfers, GRACE 2, GUARD 10000. Pluto muted. RF-valid latency was unmeasured. Across 764 completed hops the median/p95 in ms were 134.987/135.984 for drain, 24.880/24.896 for tuner programming, and 34.001/34.043 for resume to first observed IQ.
+
+A zero-byte bulk error during the natural drain left the control request queued and handed the endpoint to recovery. The worker reported timeout, so the benchmark immediately attempted teardown. Uninstall retained the host because enumeration quiescence was unproven. That safety check remains in effect. The serial trace cannot establish the cause of the first bulk error.
+
+The revised worker treats an accepted current-stream retune deferred to endpoint recovery like other queued retunes. A genuine drain timeout still reports failure. Host injection reproduces the original failure, verifies ownership release and revision preservation, and exercises subsequent apply. Benchmark recovery_blocks counts blocks from an identified intervening recovery epoch on the prior channel. Those blocks cannot satisfy hop success. A physical replay is pending.
+
+Gemini: build the branch with the same SDK, USB-Serial-JTAG console and saved sdkconfig. Capture the firmware SHA-256, serial output and exact command. Repeat the 100-hop smoke then the failed baseline on COM17 with the same configuration. Inspect every bulk error, recovery, successful matching generation and final uninstall. If no bulk error occurs, record a baseline pass separately from recovery-path exercise. Physical bias stays disabled. After baseline qualification, compare 4 x 4096 with 4 x 16384 in short alternating tone-witness runs. Record per-run p95 RF-witness latency and failure counts before any longer run.

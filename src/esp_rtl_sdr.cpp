@@ -2917,7 +2917,7 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h, uint64_t expected_e
         h->ep0_sideband_busy = false;
         return ESP_OK;
     }
-    if (h->ep_stall_recover) { h->ep0_sideband_busy = false; return ESP_RTL_SDR_ERR_USB; }
+    if (h->ep_stall_recover) { h->ep0_sideband_busy = false; return ESP_OK; }
     h->retune_busy = true;
 
     /* Phase timing for the hot retune.
@@ -2931,9 +2931,12 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h, uint64_t expected_e
 
     const uint32_t grace_ms = h->cfg.retune_drain_grace_ms ? h->cfg.retune_drain_grace_ms : 800;
     if (!bulk_pause_and_drain(h, grace_ms)) {
+        // Recovery owns the endpoint next. The delivery task will apply the queued revision.
+        const bool deferred = h->ep_stall_recover && h->streaming && !h->device_gone &&
+            h->control_mailbox.epoch() == expected_epoch;
         h->retune_busy = false;
         h->ep0_sideband_busy = false;
-        return ESP_RTL_SDR_ERR_TIMEOUT;
+        return deferred ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT;
     }
 
     if (!h->streaming || h->device_gone) {

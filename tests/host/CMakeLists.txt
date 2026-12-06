@@ -244,3 +244,13 @@ add_executable(esp_rtl_sdr_retune_worker_tests ${CMAKE_CURRENT_BINARY_DIR}/test_
 target_include_directories(esp_rtl_sdr_retune_worker_tests PRIVATE ../../private)
 target_link_libraries(esp_rtl_sdr_retune_worker_tests PRIVATE Threads::Threads)
 add_test(NAME retune_worker COMMAND esp_rtl_sdr_retune_worker_tests)
+
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS sideband_worker_harness.cpp.in ../scripts/generate_sideband_worker_test.py ../../private/rtl_control_mailbox.hpp)
+execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/generate_sideband_worker_test.py ${CMAKE_CURRENT_BINARY_DIR}/test_actual_sideband_worker.cpp RESULT_VARIABLE sideband_worker_result)
+if(NOT sideband_worker_result EQUAL 0)
+  message(FATAL_ERROR "Could not generate sideband/stop worker regression")
+endif()
+add_executable(esp_rtl_sdr_sideband_worker_tests ${CMAKE_CURRENT_BINARY_DIR}/test_actual_sideband_worker.cpp)
+target_include_directories(esp_rtl_sdr_sideband_worker_tests PRIVATE ../../private)
+target_link_libraries(esp_rtl_sdr_sideband_worker_tests PRIVATE Threads::Threads)
+add_test(NAME sideband_worker COMMAND esp_rtl_sdr_sideband_worker_tests)

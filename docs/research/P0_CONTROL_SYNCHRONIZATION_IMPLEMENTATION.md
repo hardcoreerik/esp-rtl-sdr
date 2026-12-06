@@ -40,3 +40,23 @@ bin=$(mktemp -d)
   g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iprivate -Itests/host/control_stubs tests/host/test_retune_mailbox.cpp -o "$bin/mailbox" && "$bin/mailbox"; } 2>&1 | tee "$log"
 ```
 Repeat with separate unique log and -O1 -g -fsanitize=address,undefined for sanitizer evidence. Full CMake/CTest and ESP-IDF gates from milestone 1 still apply. Validate sideband revision ownership before qualification. Preserve 8a7e864 attachment/probe fix. No hardware testing or merge.
+
+## Milestone 3 — sideband and cross-control ownership
+
+Production candidate blob 23b0335d939c7d9d410f88dddfcb3bb169918dea. All seven live controls use the fixed mailbox. No volatile pending flags remain. Sideband publication occurs under the API lock with streaming/lifecycle admission checks; the old claimed-but-not-streaming direct EP0 fallback is removed (public contract requires start). EP0 owner snapshots sideband with an atomic retune/rate priority check. Drain timeout retires no revisions and never resurrects canceled flags. Execution uses the immutable batch; terminal completion consumes only matching revisions. Gain/manual and AUTO supersede each other via publication cancellation masks. Last accepted gain/mode and RTL AGC can be read as software shadows within the stream; they do not overwrite worker-owned gain/AGC state on enqueue. Bias/width getters prefer pending requests, then the retained shadow; failed bias cleanup clears the old retained preference. Stop cancels pending ON rather than applying it to a later stream; queued OFF prevents retaining an already-applied ON. Detach observed during sideband drain or a failed bias operation prevents further sideband hardware steps.
+
+Retune captures all pending slots after drain, but consumes only frequency/rate and captured bandwidth or incompatible direct-Q gain revisions. Other sideband revisions remain pending. A captured width older than the rate request resets; a compatible later width may be applied in the same window. Widths validated against pending RF/rate are revalidated at execution; incompatible widths fall back to automatic on retune with a log, or fail on sideband apply. Failed RF transaction retires captured width to avoid replay on old RF; newer width survives. No tuner register sequence, USB geometry, API signatures or scanning defaults changed. Asynchronous failure still uses last_error and acquisition certainty rather than per-request public outcomes. Getter fallback to retained fields, concurrent applied-state reads, fault/disconnect epoch invalidation, stale completion/event ordering, and mid-EP0 detach in the retune path require further work. A queued control can be superseded before execution; once captured the older request may run before its successor. Retune priority can defer sideband indefinitely under continuous retunes; quantify this in subsequent validation. Do not flash this intermediate candidate.
+
+### Focused sandbox evidence
+Exact production blocks hashed against GitHub: retune e53bc3c36abace6829e0cacadbd477bad1b12cd0; sideband 36cc0a71d009d5febd363bf039b1ee0f2968df03; stop 2373f12f9a66b8086eef083e0cde41d7b34f2eef. Header a9b7f2206c712cf3b0b96c02198769d57172842b; harness 3ed5da77c2907d68abbf34269abe483ec8830968. C++17 GCC -O2 -Wall -Wextra -Werror -pthread and separate ASan/UBSan (-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie) PASS. Final mocked run: drains=17 tunes=1 rates=2 resumes=14 gains=3 autos=1 biases=3 agcs=3 widths=7 failed_epochs=3. Tests include AUTO/manual supersession during drain/timeout, failed bias and width with newer requests, independent AGC, retune priority, width after/before rate, direct-Q cross-control cancellation, detach during drain and failed bias, and three actual stop bias-retention cases. Hardware operations are mocks; public API setters and whole target translation unit were reviewed but not executed or compiled in this harness. No full host/API hygiene/native build or physical retunes in this milestone. Prior milestones' measurements are not new evidence.
+
+### Reproduce from repository root
+```sh
+set -o pipefail
+log="sideband-controls-$(date -u +%Y%m%dT%H%M%S%NZ).log"
+bin=$(mktemp -d)
+{ python3 tests/scripts/generate_sideband_worker_test.py "$bin/actual.cpp" &&
+  g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iprivate "$bin/actual.cpp" -o "$bin/actual" &&
+  "$bin/actual"; } 2>&1 | tee "$log"
+```
+Repeat in a separate log with sanitizer flags above. CMake registers sideband_worker. Full CTest, API validation, whitespace checks, ESP-IDF builds and Gemini hardware qualification remain outstanding. No PR, merge, or Local MCP access.

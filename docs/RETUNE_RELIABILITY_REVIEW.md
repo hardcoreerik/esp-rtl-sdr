@@ -336,3 +336,7 @@ no lost claim, no double release or HCD assertion.
 ### P0 control synchronization research milestone 2
 
 Frequency/rate candidate: revision-specific acknowledgment, stream-generation admission, post-drain snapshot; focused host regressions pass against exact extracted retune worker with mocked hardware. Full host/native builds outstanding; sideband and applied-state races remain. See [implementation evidence](research/P0_CONTROL_SYNCHRONIZATION_IMPLEMENTATION.md). Not hardware-qualified.
+
+### P0 control synchronization research milestone 3
+
+All seven live controls migrated to the mailbox; exact extracted retune, sideband and stop workers passed deterministic host tests with USB mocks and ASan/UBSan. Captured bandwidth/gain supersession is revision-scoped; pending bias OFF blocks public-stop bias retention. Requested shadows are not physical readbacks. Complete lifecycle/callback/applied-state synchronization and full qualification remain open. See [implementation evidence](research/P0_CONTROL_SYNCHRONIZATION_IMPLEMENTATION.md).

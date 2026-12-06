@@ -846,3 +846,6 @@ also carries the concurrent multi-receiver foundation below.
 
 - Stand-alone **esp_rtl_sdr** rename, Phase 1 desktop-shaped API, smoke example,
   Project_truth / architecture / Roadmap, GitHub hardcoreerik/esp-rtl-sdr.
+
+
+P0 qualification fixed an undefined enum read in configuration validation and extended the stress test to three seeds and all eight concurrent control publishers.

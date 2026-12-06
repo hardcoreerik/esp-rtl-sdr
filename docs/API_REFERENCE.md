@@ -1943,3 +1943,6 @@ EP0 released. Stop may return BUSY during that completion, and must be
 retried outside callbacks. Unrelated events are not globally ordered.
 Host and IDF 5.5.4 compile gates passed; IDF 6.1 and physical qualification
 are still outstanding. Acceptance is not proof of applied configuration.
+
+
+The install and stream configuration validators inspect delivery mode and preset before using their values. Invalid numeric representations return ESP_ERR_INVALID_ARG.

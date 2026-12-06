@@ -108,3 +108,6 @@ No device access, flashing, SDK modification, upstream merge or other agent work
 - Physical qualification remains outstanding: Gemini owns radio access. No new throughput, retune latency, RF validity, target stack usage or long soak claim. Earlier baseline is not candidate evidence.
 
 See HANDOFF.md for reproduction and remaining acceptance gates.
+
+
+The [independent qualification record](P0_FINAL_QUALIFICATION.md) supersedes the milestone 5 sanitizer and stress coverage counts for firmware bac26fa.

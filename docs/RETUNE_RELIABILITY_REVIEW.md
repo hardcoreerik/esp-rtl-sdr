@@ -469,3 +469,6 @@ Reconciled callback ownership and metrics changes from 5e558ba with mailbox life
 
 ## P0 integrated candidate
 See docs/research/P0_CONTROL_SYNCHRONIZATION_IMPLEMENTATION.md milestone 5 and HANDOFF.md. Both full host suites and 5.5.4 native build pass; 6.1 and physical qualification remain open. No new measured retune latency.
+
+
+The [P0 qualification record](research/P0_FINAL_QUALIFICATION.md) reconciles callback and metrics changes at reliability tip 5e558ba and distinguishes host tests from physical retune measurements.

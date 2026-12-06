@@ -47,3 +47,6 @@ distinguishes queued, running and canceling work, supporting explicit ownership
 rather than a single pending boolean. No third-party code copied; comparison
 is scoped to documented ownership and API patterns, not a comprehensive
 benchmark of every SDR stack. Host mocks do not prove target timing.
+
+
+The [independent qualification record](P0_FINAL_QUALIFICATION.md) records the invalid-enum reproduction and final host concurrency evidence.

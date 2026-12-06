@@ -11,6 +11,7 @@
 
 #include "esp_rtl_sdr.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -32,6 +33,9 @@
 #include "freertos/task.h"
 #include "usb/usb_host.h"
 
+#if CONFIG_ESP_RTL_SDR_P1
+#include "rtl_ep0_trace.hpp"
+#endif
 #include "rtl_profile.hpp"
 #include "rtl_progress.hpp"
 #include "rtl_metrics_guard.hpp"
@@ -382,6 +386,13 @@ struct esp_rtl_sdr_handle {
     bool ctrl_stall = false;
     uint16_t ctrl_data_len = 0; /* bytes the device returned in the data stage of the last control transfer */
     int64_t ctrl_callback_us = 0; /* published with ctrl_sem; not hardware completion time */
+#if CONFIG_ESP_RTL_SDR_P1
+    rtl_ep0::Trace<96> ep0_trace;
+    bool ep0_trace_enabled = false;
+    int64_t ep0_cb_entry = 0, ep0_cb_retire = 0;
+    uint32_t ep0_sequence = 0;
+    uint16_t ep0_operation = 0;
+#endif
     uint32_t last_pll_if_hz = 0; /* PLL IF used by the last run_tune */
     bool e4000_offset_requested = false;
     uint32_t e4000_rate_sps = ESP_RTL_SDR_RATE_960K;
@@ -788,12 +799,18 @@ static void ctrl_cb(usb_transfer_t *xfer)
     if (h == nullptr) {
         return;
     }
+#if CONFIG_ESP_RTL_SDR_P1
+    if (h->ep0_trace_enabled) h->ep0_cb_entry = esp_timer_get_time();
+#endif
     h->ctrl_status = (xfer->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
     h->ctrl_stall = (xfer->status == USB_TRANSFER_STATUS_STALL);
     h->ctrl_data_len = rtl_usb::ctrl_data_bytes(xfer->actual_num_bytes);
     h->ctrl_callback_us = esp_timer_get_time();
     // Wake first; retirement is the callback's final access to the handle.
     xSemaphoreGive(h->ctrl_sem);
+#if CONFIG_ESP_RTL_SDR_P1
+    if (h->ep0_trace_enabled) h->ep0_cb_retire = esp_timer_get_time();
+#endif
     h->ctrl_inflight.store(false, std::memory_order_release);
 }
 
@@ -969,6 +986,18 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
     }
     esp_err_t final_err = ESP_FAIL;
     for (int attempt = 0; attempt < 3; ++attempt) {
+#if CONFIG_ESP_RTL_SDR_P1
+        rtl_ep0_trace_t trace{};
+        if (h->ep0_trace_enabled) {
+            trace.prepare = esp_timer_get_time();
+            trace.sequence = h->ep0_sequence;
+            trace.operation = h->ep0_operation++;
+            trace.type = bm; trace.request = bRequest; trace.length = wLength;
+            trace.value = wValue; trace.index = wIndex; trace.attempt = attempt + 1;
+            trace.usb_status = -1;
+            if (!rtl_usb::is_in(bm) && data) std::memcpy(trace.payload, data, std::min<size_t>(8, wLength));
+        }
+#endif
         usb_transfer_t *x = h->ctrl_xfer;
         auto *setup = reinterpret_cast<usb_setup_packet_t *>(x->data_buffer);
         setup->bmRequestType = bm;
@@ -995,7 +1024,13 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
         const int64_t t_submit = esp_timer_get_time();
         esp_err_t ret = usb_host_transfer_submit_control(h->client, x);
         const int64_t t_submitted = esp_timer_get_time();
+#if CONFIG_ESP_RTL_SDR_P1
+        if (h->ep0_trace_enabled) { trace.submit = t_submit; trace.submitted = t_submitted; }
+#endif
         if (ret != ESP_OK) {
+#if CONFIG_ESP_RTL_SDR_P1
+            if (h->ep0_trace_enabled) { trace.result = ret; h->ep0_trace.append(trace); }
+#endif
             h->ctrl_inflight.store(false, std::memory_order_release);
             final_err = ESP_RTL_SDR_ERR_USB;
             break;
@@ -1017,10 +1052,21 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t
         // A woken task can preempt the callback before its retirement store.
         // Do not reuse the shared transfer or its semaphore until that store.
         if (!completed || !wait_ctrl_idle(h, 200)) {
+#if CONFIG_ESP_RTL_SDR_P1
+            if (h->ep0_trace_enabled) { trace.result = ESP_RTL_SDR_ERR_TIMEOUT; trace.dispatch = esp_timer_get_time(); h->ep0_trace.append(trace); }
+#endif
             final_err = ESP_RTL_SDR_ERR_TIMEOUT;
             break;
         }
         const int64_t t_wake = esp_timer_get_time();
+#if CONFIG_ESP_RTL_SDR_P1
+        if (h->ep0_trace_enabled) {
+            trace.callback = h->ep0_cb_entry; trace.retire = h->ep0_cb_retire;
+            trace.dispatch = t_wake; trace.usb_status = x->status; trace.result = h->ctrl_status;
+            if (rtl_usb::is_in(bm)) std::memcpy(trace.payload, x->data_buffer + sizeof(usb_setup_packet_t), std::min<size_t>(8, h->ctrl_data_len));
+            h->ep0_trace.append(trace);
+        }
+#endif
         RTL_LOGD(h, "ep0 timing us: submit=%lld callback=%lld wake=%lld value=%04x index=%04x attempt=%d result=%d",
                  (long long)(t_submitted-t_submit), (long long)(h->ctrl_callback_us-t_submit),
                  (long long)(t_wake-h->ctrl_callback_us), (unsigned)wValue, (unsigned)wIndex, attempt, (int)h->ctrl_status);

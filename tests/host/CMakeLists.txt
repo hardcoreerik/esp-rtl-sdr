@@ -286,3 +286,6 @@ set_tests_properties(control_lifecycle_stress PROPERTIES TIMEOUT 60)
 target_link_libraries(esp_rtl_sdr_actual_uninstall_tests PRIVATE Threads::Threads)
 target_link_libraries(esp_rtl_sdr_probe_attachment_tests PRIVATE Threads::Threads)
 target_link_libraries(esp_rtl_sdr_retune_drain_tests PRIVATE Threads::Threads)
+
+add_executable(ep0_trace_test test_ep0_trace.cpp)
+add_test(NAME ep0_trace COMMAND ep0_trace_test)

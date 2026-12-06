@@ -1,4 +1,5 @@
 #include "rtl_probe_attachment.hpp"
+#include "rtl_control_mailbox.hpp"
 #define portENTER_CRITICAL(x) ((void)0)
 #define portEXIT_CRITICAL(x) ((void)0)
 #include "esp_rtl_sdr.h"
@@ -12,6 +13,7 @@
 #define ESP_LOGI(...) ((void)0)
 enum class RtlProfileId { Unknown, Supported };
 struct esp_rtl_sdr_handle {
+    rtl_control::Mailbox<std::mutex> control_mailbox;
     std::atomic<bool> device_gone{false}, start_inflight{false},stop_inflight{false};
     std::atomic<bool> ep0_sideband_busy{false};
     void *dev = reinterpret_cast<void *>(1), *probe_q = nullptr;
@@ -71,7 +73,7 @@ static esp_err_t usb_host_device_close(void *, void *) {
 }
 // ACTUAL_CLOSE_OPENED
 // ACTUAL_RELEASE_UNPLUG
-static void clear_profile_runtime_state(esp_rtl_sdr_handle *h) { h->profile = RtlProfileId::Unknown; }
+static void clear_profile_runtime_state(esp_rtl_sdr_handle *h) { h->control_mailbox.close(); h->profile = RtlProfileId::Unknown; }
 static int xQueueSend(void *, const uint8_t *, unsigned) { ++rescans; return 1; }
 static void emit_after_unlock(esp_rtl_sdr_handle *, esp_rtl_sdr_event_t event, const void *payload,
                               esp_rtl_sdr_event_cb_t cb, void *ctx) {
@@ -82,6 +84,7 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, unsigned) {
     ++stopped;
     if (h->dev == reinterpret_cast<void *>(2)) ++replacement_cleanup;
     h->streaming = false;
+    h->control_mailbox.close();
     return cleanup_result;
 }
 // ACTUAL_DISCONNECT

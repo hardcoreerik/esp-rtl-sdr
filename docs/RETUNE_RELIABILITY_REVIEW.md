@@ -332,3 +332,7 @@ descriptor-only and invasive tuner-probe paths, unplug during bind,
 replug and rebind, two receivers contending for an address, and failed
 close/retry; no false ready for a known detached temporary attachment,
 no lost claim, no double release or HCD assertion.
+
+### P0 control synchronization research milestone 2
+
+Frequency/rate candidate: revision-specific acknowledgment, stream-generation admission, post-drain snapshot; focused host regressions pass against exact extracted retune worker with mocked hardware. Full host/native builds outstanding; sideband and applied-state races remain. See [implementation evidence](research/P0_CONTROL_SYNCHRONIZATION_IMPLEMENTATION.md). Not hardware-qualified.

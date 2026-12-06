@@ -1923,3 +1923,5 @@ Recompile consumers of the unreleased progress struct at this revision:
 struct_size must match exactly. Existing pre-progress public types remain
 unchanged. The byte-associated metadata API remains the authority for
 epoch, tuning generation, and per-consumer loss and guard classification.
+
+**Research branch control ownership:** frequency and live-rate requests use latest-value coalescing per stream generation. A successful return from a queued or already-busy apply is acceptance, not proof that this individual revision reached hardware. An older terminal outcome cannot erase a newer pending revision (including identical values); stop/reset/attachment retirement cancel pending frequency/rate work. Existing acquisition metadata and events remain the applied-state evidence. Sideband controls are not migrated in this milestone. Native qualification is pending.

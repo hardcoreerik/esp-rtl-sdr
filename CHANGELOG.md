@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **P0 control ownership (research milestone, not qualified):** route live frequency and rate requests through a revision-owned SMP mailbox, snapshot after natural drain, guard old callers by stream generation, and retire only the captured revisions. Focused source-extracted worker and mailbox tests pass with host mocks and ASan/UBSan; full host, ESP-IDF and physical qualification pending. Sideband races remain.
+
 - **P0 probe attachment:** reserve USB claims during temporary identification, fence promotion against observed detach and outstanding control ownership, preserve deferred close claims, and synchronize candidate claim reads. 28 host suites and native build pass; physical hotplug and multi-handle tests pending.
 
 - **7760112 hardware ladder:** 10,000 target on 4 x 16 KiB (10002/0), 2,000 on 4 x 8 KiB (2003/0) and 4 x 4 KiB (2021/0), zero reported USB errors/gaps/loss/ring drops. Median first IQ 204.319/124.408/84.380 ms respectively (256-retune windows). Reception equivalence and newer revisions remain unqualified. See docs/RETUNE_USB_RELIABILITY.md.

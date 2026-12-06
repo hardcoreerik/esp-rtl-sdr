@@ -292,3 +292,5 @@ guarantee or RF-validity guarantee is implied.
 ### Temporary identification ownership
 
 Discovery-only identification reserves the USB address until its SDK handle closes. A known detached probe or probe with outstanding EP0 ownership cannot be promoted. A deferred close retains its claim. Discovery can temporarily omit a contended address; applications must tolerate asynchronous detach after READY.
+
+**Research branch control ownership:** frequency and live-rate requests use latest-value coalescing per stream generation. A successful return from a queued or already-busy apply is acceptance, not proof that this individual revision reached hardware. An older terminal outcome cannot erase a newer pending revision (including identical values); stop/reset/attachment retirement cancel pending frequency/rate work. Existing acquisition metadata and events remain the applied-state evidence. Sideband controls are not migrated in this milestone. Native qualification is pending.

@@ -889,14 +889,17 @@ static void apply_profile_to_handle(esp_rtl_sdr_handle *h, RtlProfileId profile,
 static bool wait_ctrl_idle(esp_rtl_sdr_handle *h, uint32_t timeout_ms)
 {
     const TickType_t started = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(timeout_ms);
+    const TickType_t poll = pdMS_TO_TICKS(5) ? pdMS_TO_TICKS(5) : 1;
     while (h->ctrl_inflight.load(std::memory_order_acquire)) {
-        if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(timeout_ms)) {
-            return false;
-        }
+        const TickType_t elapsed = xTaskGetTickCount() - started;
+        if (elapsed >= budget) return false;
+        const TickType_t remaining = budget - elapsed;
+        const TickType_t step = poll < remaining ? poll : remaining;
         if (h->client != nullptr && xTaskGetCurrentTaskHandle() == h->client_task) {
-            (void)usb_host_client_handle_events(h->client, pdMS_TO_TICKS(5));
+            (void)usb_host_client_handle_events(h->client, step);
         } else {
-            vTaskDelay(pdMS_TO_TICKS(5));
+            vTaskDelay(step);
         }
     }
     return true;
@@ -2808,6 +2811,22 @@ static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
     if (h->live_urbs != 0) {
         bulk_stream_fault(h, ESP_RTL_SDR_ERR_USB, "resume with outstanding URBs", ESP_RTL_SDR_TRANSPORT_FAULT_RESUME_OWNERSHIP);
         return ESP_RTL_SDR_ERR_USB;
+    }
+    // The logical EP0 deadline may expire before USB retires the control write.
+    // Keep the EP0 window and bulk pause until retirement, or fault boundedly.
+    if (h->ctrl_inflight.load(std::memory_order_acquire)) {
+        constexpr uint32_t retirement_ms = 300;
+        // Resume runs on app/delivery tasks. Fail closed on the client
+        // task too, rather than blocking or recursively pumping its callbacks.
+        const bool on_client_task = xTaskGetCurrentTaskHandle() == h->client_task;
+        const bool retired = !on_client_task && wait_ctrl_idle(h, retirement_ms);
+        if (!h->streaming || h->device_gone || h->stop_inflight || h->destroying)
+            return ESP_RTL_SDR_ERR_NOT_STREAMING;
+        if (!retired) {
+            bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, "resume control retirement timeout",
+                              ESP_RTL_SDR_TRANSPORT_FAULT_RESUME_OWNERSHIP);
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
     }
     h->progress.arm(now_ms());
     h->pause_resubmit = false;

@@ -1,6 +1,8 @@
 #include "rtl_progress.hpp"
 #include <atomic>
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include "esp_rtl_sdr_acquisition.h"
 #define RTL_LOGW(...) ((void)0)
 #define RTL_LOGE(...) ((void)0)
@@ -14,6 +16,8 @@ struct usb_transfer_t {
 struct esp_rtl_sdr_handle {
     rtl_progress::Tracker progress;
     std::atomic<unsigned> live_urbs{0};
+    std::atomic<bool> ctrl_inflight{false}, stop_inflight{false}, destroying{false};
+    void *client=reinterpret_cast<void*>(2),*client_task=reinterpret_cast<void*>(3);
     bool streaming=true,pause_resubmit=false,device_gone=false,ep_stall_recover=false;
     esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
     esp_err_t last_error=ESP_OK;
@@ -23,6 +27,26 @@ struct esp_rtl_sdr_handle {
 };
 static unsigned submissions,signals,interrupts,fail_at,error_at;
 static bool ownership_visible=true;
+using TickType_t=unsigned;
+// A 100 Hz target rounds 5 ms down to zero: retirement must still yield.
+#define pdMS_TO_TICKS(ms) ((ms)/10u)
+static TickType_t ticks,retire_at,detach_at,stop_at;
+static unsigned wait_polls,event_polls;
+static esp_rtl_sdr_handle* waiting;
+static void* running_task=nullptr;
+static TickType_t xTaskGetTickCount(){return ticks;}
+static void* xTaskGetCurrentTaskHandle(){return running_task;}
+static void advance_wait(TickType_t delay) {
+    if (delay==0) std::abort(); // zero-delay polling cannot wait for USB on a lower-priority client
+    ++wait_polls;
+    ticks+=delay;
+    if (retire_at && ticks>=retire_at) waiting->ctrl_inflight=false;
+    if (detach_at && ticks>=detach_at) waiting->device_gone=true;
+    if (stop_at && ticks>=stop_at) waiting->stop_inflight=true;
+    if (!waiting->pause_resubmit || submissions) ownership_visible=false;
+}
+static void vTaskDelay(TickType_t delay){advance_wait(delay);}
+static esp_err_t usb_host_client_handle_events(void*, TickType_t delay){++event_polls;advance_wait(delay);return ESP_OK;}
 static void xSemaphoreGive(void*){++signals;}
 static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){++interrupts;}
 static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*,esp_rtl_sdr_transport_fault_t why){h->progress.note_fault(why,err);h->streaming=false;h->pause_resubmit=true;h->state=ESP_RTL_SDR_STATE_FAULT;h->last_error=err;}
@@ -30,7 +54,7 @@ static void bulk_cb(usb_transfer_t*);
 static esp_err_t usb_host_transfer_submit(usb_transfer_t*x){
     ++submissions;
     auto*h=static_cast<esp_rtl_sdr_handle*>(x->context);
-    if(!h->live_urbs)ownership_visible=false;
+    if(!h->live_urbs || h->ctrl_inflight)ownership_visible=false;
     if(submissions==fail_at)return ESP_ERR_INVALID_STATE;
     if(submissions==error_at){x->status=USB_TRANSFER_STATUS_ERROR;bulk_cb(x);}
     return ESP_OK;
@@ -44,6 +68,8 @@ static void reset(esp_rtl_sdr_handle&h,usb_transfer_t&a,usb_transfer_t&b){
     h.state=ESP_RTL_SDR_STATE_STREAMING;h.last_error=ESP_OK;
     a.status=b.status=USB_TRANSFER_STATUS_COMPLETED;
     submissions=signals=interrupts=fail_at=error_at=0;ownership_visible=true;
+    ticks=retire_at=detach_at=stop_at=wait_polls=event_polls=0; waiting=&h; running_task=nullptr;
+    h.ctrl_inflight=h.stop_inflight=h.destroying=false;
 }
 int main(){
     esp_rtl_sdr_handle h;usb_transfer_t a,b;usb_transfer_t*pool[]={&a,&b};h.bulk=pool;h.bulk_num=2;a.context=b.context=&h;
@@ -71,5 +97,20 @@ int main(){
     CHECK(bulk_resume(&h)!=ESP_OK&&h.live_urbs==1&&submissions==2&&!h.streaming&&ownership_visible);
     reset(h,a,b);
     CHECK(bulk_resume(&h)==ESP_OK&&h.live_urbs==2&&submissions==2&&ownership_visible);
-    std::puts("actual bulk resubmit/ownership: callback failures, cancellation, early completion and partial resume passed");
+    CHECK(wait_polls==0);
+    // Ordinary delayed completion: the old descriptor must retire before any new IQ.
+    reset(h,a,b); h.pause_resubmit=true; h.ctrl_inflight=true; retire_at=2;
+    CHECK(bulk_resume(&h)==ESP_OK&&wait_polls==2&&event_polls==0&&submissions==2&&ownership_visible);
+    reset(h,a,b); h.pause_resubmit=true; h.ctrl_inflight=true; retire_at=2; running_task=h.client_task;
+    CHECK(bulk_resume(&h)==ESP_RTL_SDR_ERR_TIMEOUT&&!wait_polls&&!event_polls&&!submissions);
+    CHECK(h.ctrl_inflight&&h.pause_resubmit&&!h.streaming&&h.state==ESP_RTL_SDR_STATE_FAULT);
+    // A control transfer that never retires faults the stream and retains ownership.
+    reset(h,a,b); h.pause_resubmit=true; h.ctrl_inflight=true;
+    CHECK(bulk_resume(&h)==ESP_RTL_SDR_ERR_TIMEOUT&&ticks==30&&h.ctrl_inflight&&h.pause_resubmit);
+    CHECK(!submissions&&!h.streaming&&h.state==ESP_RTL_SDR_STATE_FAULT&&ownership_visible);
+    reset(h,a,b); h.pause_resubmit=true; h.ctrl_inflight=true; retire_at=2; detach_at=1;
+    CHECK(bulk_resume(&h)==ESP_RTL_SDR_ERR_NOT_STREAMING&&!submissions&&h.pause_resubmit&&ownership_visible);
+    reset(h,a,b); h.pause_resubmit=true; h.ctrl_inflight=true; retire_at=2; stop_at=1;
+    CHECK(bulk_resume(&h)==ESP_RTL_SDR_ERR_NOT_STREAMING&&!submissions&&h.pause_resubmit&&ownership_visible);
+    std::puts("actual bulk resubmit/ownership: callback ownership and bounded EP0 retirement passed");
 }

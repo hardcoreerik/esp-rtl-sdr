@@ -46,8 +46,11 @@ callbacks, physical RF readback, or bounded latency during permanent faults.
 
 ## Gemini qualification assignment, December 5, 2026 (Pacific)
 
-Firmware source commit **bac26faf9d725e258106c9e5671afd5b4da7bd41**, branch research/p0-control-synchronization. ESP-IDF 5.5.4 build on NEWCOREPC is in F:/tmp/esp-rtl-sdr-p0-independent-0644/build-final-bac26fa. From the repository root in an activated SDK shell, reproduce with:
+Firmware source commit **bac26faf9d725e258106c9e5671afd5b4da7bd41**, branch research/p0-control-synchronization. The acceptance image was built with ESP-IDF 5.5.4. Create a detached worktree at the exact revision, then build from that worktree in an activated SDK shell:
 
+    git worktree add --detach ../esp-rtl-sdr-bac26fa bac26faf9d725e258106c9e5671afd5b4da7bd41
+    cd ../esp-rtl-sdr-bac26fa
+    git rev-parse HEAD
     idf.py -C examples/p4_retune_benchmark -B build-final-bac26fa -DIDF_TARGET=esp32p4 build
 
 Use the hardware acceptance matrix above. Keep physical bias disabled. Save the full timestamped serial transcript, startup firmware identity and SHA-256 of the image flashed, board, port, dongle, transfer geometry, seed or command sequence, duration and counters. Record which controls actually have serial coverage. Return the log paths and call out every skipped case. The baseline, mixed-control, lifecycle and soak gates are open until evidence for this firmware is reviewed.

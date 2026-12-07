@@ -317,6 +317,7 @@ struct IqSlot {
     uint32_t sequence = 0;
     uint32_t frequency_hz = 0;
     uint32_t sample_rate_sps = 0;
+    uint32_t pull_generation = 0;
     int64_t host_timestamp_us = 0;
     uint8_t device_id = 0;
     int gain_tenth_db = 0;
@@ -542,15 +543,13 @@ struct esp_rtl_sdr_handle {
     uint8_t tuner_reg_val[32] = {0};
     uint32_t tuner_reg_known = 0;   /* bitmask over tuner_reg_val */
     size_t pull_cap = 0;
-    /* Single-producer / single-consumer ring.
-     *
-     * pull_w is written ONLY by the USB completion callback, pull_r ONLY by
-     * esp_rtl_sdr_read(). Occupancy is derived from the pair, so neither
-     * side writes the other's index and no mutex is needed on either path.
-     * One slot is left empty so full and empty are distinguishable without
-     * a shared count - that count was the field that forced the lock. */
+    /* SPSC between lifecycle resets. Direct USB publication stays lock-free;
+     * a reset may run only after the URBs retire. pull_mux serializes legacy
+     * copies and task-side slot publication with that reset. One byte stays
+     * empty so full and empty are distinguishable without a shared count. */
     std::atomic<size_t> pull_r{0};
     std::atomic<size_t> pull_w{0};
+    std::atomic<uint32_t> pull_generation{0};
     SemaphoreHandle_t pull_mux = nullptr;
     SemaphoreHandle_t pull_sem = nullptr;
 };
@@ -2541,6 +2540,7 @@ static void bulk_cb(usb_transfer_t *xfer)
             const bool certain = h->control_configuration_certain && !h->device_gone;
             slot->frequency_hz = certain ? h->frequency_hz.load() : 0;
             slot->sample_rate_sps = h->sample_rate_sps;
+            slot->pull_generation = h->pull_generation.load(std::memory_order_acquire);
             slot->host_timestamp_us = esp_timer_get_time();
             slot->device_id = h->logical_index;
             slot->gain_tenth_db = h->gain_tenth_db;
@@ -3220,8 +3220,10 @@ static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h, uint64_t expected_e
     }
     if (!live_batch() && err == ESP_OK) err = ESP_RTL_SDR_ERR_NOT_STREAMING;
     t_fifo = esp_timer_get_time();
-    if (err == ESP_OK && rate_applied && esp_rtl_sdr_delivery_mode_uses_read(h->cfg.delivery_mode)) {
-        pull_ring_reset(h);   /* queued samples are at the old rate; the acquisition epoch below marks the break */
+    if (rate_applied && esp_rtl_sdr_delivery_mode_uses_read(h->cfg.delivery_mode)) {
+        /* URBs are drained. Fence legacy reads and old queued publication
+         * before resuming or announcing the rate; tagged epochs are retained. */
+        pull_ring_reset(h);
     }
     if (!live_batch() && err == ESP_OK) err = ESP_RTL_SDR_ERR_NOT_STREAMING;
     if (err == ESP_OK) {
@@ -3383,23 +3385,42 @@ static void pull_ring_push(esp_rtl_sdr_handle *h, const uint8_t *data, size_t by
 
 static void pull_ring_reset(esp_rtl_sdr_handle *h)
 {
-    if (h == nullptr || h->pull_mux == nullptr) {
+    // Opt-in descriptors retain old queued samples and their original epochs.
+    if (h == nullptr || h->acquisition) return;
+    if (h->pull_mux == nullptr) {
+        h->pull_generation.fetch_add(1, std::memory_order_release);
         return;
     }
-    // Opt-in descriptors retain old queued samples and their original epochs.
-    if (h->acquisition) return;
-    if (xSemaphoreTake(h->pull_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
-        /* Callers must guarantee no producer is in flight: either before the
-         * bulk pool is allocated, or after it has been freed. The mutex no
-         * longer provides that - the USB callback does not take it. */
-        h->pull_r.store(0, std::memory_order_relaxed);
-        h->pull_w.store(0, std::memory_order_relaxed);
-        xSemaphoreGive(h->pull_mux);
-    }
+    /* The direct USB path does not take this mutex. Callers drain all URBs
+     * or call before the first submission. Task-side publication and reads
+     * take it only around a copy, never while waiting for new samples. */
+    xSemaphoreTake(h->pull_mux, portMAX_DELAY);
+    h->pull_generation.fetch_add(1, std::memory_order_release);
+    h->pull_r.store(0, std::memory_order_relaxed);
+    h->pull_w.store(0, std::memory_order_relaxed);
     if (h->pull_sem != nullptr) {
-        while (xSemaphoreTake(h->pull_sem, 0) == pdTRUE) {
-        }
+        (void)xSemaphoreTake(h->pull_sem, 0); // binary notification from the old generation
     }
+    xSemaphoreGive(h->pull_mux);
+}
+
+/* Slot delivery runs on a task. A slot may have been dequeued before a
+ * concurrent rate change, so validate and copy under the same reset fence. */
+static void pull_ring_publish_slot(esp_rtl_sdr_handle *h, const uint8_t *data, size_t bytes,
+                                  uint32_t generation, const esp_rtl_sdr_sample_meta_t *metadata)
+{
+    if (h->acquisition) {
+        pull_ring_push(h, data, bytes, metadata);
+        return;
+    }
+    xSemaphoreTake(h->pull_mux, portMAX_DELAY);
+    if (generation == h->pull_generation.load(std::memory_order_acquire)) {
+        pull_ring_push(h, data, bytes, nullptr);
+    } else {
+        RtlMetricsGuard guard(h->metrics_mux);
+        h->metrics.consumer_drops += static_cast<uint32_t>(bytes);
+    }
+    xSemaphoreGive(h->pull_mux);
 }
 
 /** Tear down pull ring under handle lock (or during uninstall). Fail-closed. */
@@ -3524,8 +3545,8 @@ static esp_err_t ensure_pull_ring(esp_rtl_sdr_handle *h)
     h->pull_cap = need;
     h->pull_r.store(0, std::memory_order_relaxed);
     h->pull_w.store(0, std::memory_order_relaxed);
-    /* pull_mux is retained for ABI/struct stability but is no longer taken
-     * on either hot path; the ring is SPSC and lock-free. */
+    /* The direct USB producer stays lock-free; task-side users share this
+     * mutex with the lifecycle reset. */
     h->pull_mux = mux;
     h->pull_sem = sem;
     return ESP_OK;
@@ -3610,7 +3631,8 @@ static void delivery_task_fn(void *arg)
         /* Lazy pull ring: allocate only when mode uses read() and IQ arrives. */
         if (esp_rtl_sdr_delivery_mode_uses_read(mode)) {
             if (ensure_pull_ring(h) == ESP_OK) {
-                pull_ring_push(h, slot->data, slot->bytes, h->acquisition ? &h->acquisition->slots[slot - h->ring] : nullptr);
+                pull_ring_publish_slot(h, slot->data, slot->bytes, slot->pull_generation,
+                                       h->acquisition ? &h->acquisition->slots[slot - h->ring] : nullptr);
             } else {
                 HandleLock lk(h, kQueryLockTicks);
                 if (lk.ok()) {
@@ -5212,12 +5234,8 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms
 
     if (drained) {
         free_bulk_pool(h);
-        /* Only safe once the bulk pool is gone. The producer no longer takes
-         * pull_mux, so resetting the indices while a URB is still in flight
-         * would race the completion callback: the indices stay in range, but
-         * occupancy and ring contents become meaningless. If we did not
-         * drain, leave the ring alone - stream start resets it before the
-         * first URB is submitted. */
+        /* The direct USB producer is lock-free. Only reset after retirement;
+         * if draining failed, stream start resets before its first submit. */
         pull_ring_reset(h);
     }
     { RtlMetricsGuard guard(h->metrics_mux); h->stream_start_ms = 0; }
@@ -6043,64 +6061,45 @@ esp_err_t esp_rtl_sdr_read(esp_rtl_sdr_handle_t handle, uint8_t *out_buf, size_t
         }
     }
 
-    const TickType_t deadline =
-        timeout_ms == 0 ? 0 : (xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms));
-    size_t copied = 0;
-
+    const TickType_t started = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(timeout_ms);
     for (;;) {
-        /* Consumer half of the SPSC ring: reads pull_w, owns pull_r, takes
-         * no lock. The producer runs in the USB completion callback, so any
-         * lock here would be waited on from a context ESP-IDF says must not
-         * block. */
-        {
-            const size_t r = handle->pull_r.load(std::memory_order_relaxed);
-            const size_t w = handle->pull_w.load(std::memory_order_acquire);
-            const size_t used = (w >= r) ? (w - r) : (handle->pull_cap - r + w);
-            size_t want = max_bytes - copied;
-            size_t n = (want < used) ? want : used;
-            n &= ~(size_t)1;            /* keep CU8 I/Q pairs together */
-            if (n > 0) {
-                const size_t first = handle->pull_cap - r;
-                const size_t c1 = (n < first) ? n : first;
-                std::memcpy(out_buf + copied, handle->pull_buf + r, c1);
-                if (n > c1) {
-                    std::memcpy(out_buf + copied + c1, handle->pull_buf, n - c1);
-                }
-                /* Release: the copy must complete before the producer sees
-                 * the space freed. */
-                handle->pull_r.store((r + n) % handle->pull_cap,
-                                     std::memory_order_release);
-                copied += n;
-                { RtlMetricsGuard guard(handle->metrics_mux); handle->metrics.bytes_consumed += n; }
-            }
+        const TickType_t elapsed = xTaskGetTickCount() - started;
+        const TickType_t lock_budget = elapsed < budget ? budget - elapsed : 0;
+        if (xSemaphoreTake(handle->pull_mux, lock_budget) != pdTRUE) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
         }
-
-        if (copied > 0) {
-            *out_bytes = copied;
+        /* The direct USB producer is lock-free; the mutex protects this
+         * copy and read index from a concurrent legacy ring reset. */
+        const size_t r = handle->pull_r.load(std::memory_order_relaxed);
+        const size_t w = handle->pull_w.load(std::memory_order_acquire);
+        const size_t used = (w >= r) ? (w - r) : (handle->pull_cap - r + w);
+        const size_t n = (max_bytes < used ? max_bytes : used) & ~size_t{1};
+        if (n > 0) {
+            const size_t first = handle->pull_cap - r;
+            const size_t c1 = (n < first) ? n : first;
+            std::memcpy(out_buf, handle->pull_buf + r, c1);
+            if (n > c1) {
+                std::memcpy(out_buf + c1, handle->pull_buf, n - c1);
+            }
+            handle->pull_r.store((r + n) % handle->pull_cap, std::memory_order_release);
+            { RtlMetricsGuard guard(handle->metrics_mux); handle->metrics.bytes_consumed += n; }
+        }
+        xSemaphoreGive(handle->pull_mux);
+        if (n > 0) {
+            *out_bytes = n;
             return ESP_OK;
         }
-        if (timeout_ms == 0) {
-            return ESP_RTL_SDR_ERR_TIMEOUT;
-        }
-        TickType_t wait = pdMS_TO_TICKS(20);
-        if (deadline > xTaskGetTickCount()) {
-            const TickType_t left = deadline - xTaskGetTickCount();
-            if (left < wait) {
-                wait = left;
-            }
-        } else {
-            return ESP_RTL_SDR_ERR_TIMEOUT;
-        }
+        if (!handle->streaming) return ESP_RTL_SDR_ERR_NOT_STREAMING;
+        const TickType_t spent = xTaskGetTickCount() - started;
+        if (spent >= budget) return ESP_RTL_SDR_ERR_TIMEOUT;
+        const TickType_t wait = std::min<TickType_t>(budget - spent, pdMS_TO_TICKS(20));
         if (handle->pull_sem != nullptr) {
             (void)xSemaphoreTake(handle->pull_sem, wait);
         } else {
             vTaskDelay(wait);
         }
-        if (xTaskGetTickCount() >= deadline) {
-            return ESP_RTL_SDR_ERR_TIMEOUT;
-        }
     }
-    return copied > 0 ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT;
 }
 
 esp_err_t esp_rtl_sdr_start_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_hz,

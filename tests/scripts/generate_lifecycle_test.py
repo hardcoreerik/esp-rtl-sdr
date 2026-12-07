@@ -211,10 +211,13 @@ Path(sys.argv[1]).with_name("test_actual_start_alloc.cpp").write_text(
 template = (root / "tests/host/acquisition_io_harness.cpp.in").read_text()
 functions = [function(source, name) for name in ["static size_t pull_ring_used(",
     "static size_t pull_ring_space(", "static esp_err_t acquisition_read(",
-    "esp_err_t esp_rtl_sdr_configure_acquisition(", "esp_err_t esp_rtl_sdr_read_ex("]]
+    "esp_err_t esp_rtl_sdr_configure_acquisition(", "esp_err_t esp_rtl_sdr_read_ex(",
+    "esp_err_t esp_rtl_sdr_read("]]
 # Skip the producer's forward declaration.
 producer_start = source.index("static void pull_ring_push(", source.index("static size_t pull_ring_space("))
-functions.insert(2, function(source[producer_start:], "static void pull_ring_push("))
+functions[2:2] = [function(source[producer_start:], name) for name in (
+    "static void pull_ring_push(", "static void pull_ring_reset(",
+    "static void pull_ring_publish_slot(")]
 Path(sys.argv[1]).with_name("test_actual_acquisition_io.cpp").write_text(
     template.replace("// ACTUAL_IO_FUNCTIONS", "\n".join(functions)))
 

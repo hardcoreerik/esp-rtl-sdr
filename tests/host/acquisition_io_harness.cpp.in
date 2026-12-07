@@ -1,5 +1,6 @@
 #include "rtl_metrics_guard.hpp"
 #include <mutex>
+#include <algorithm>
 #include "rtl_progress.hpp"
 #include "rtl_acquisition.hpp"
 #include <cstring>
@@ -8,6 +9,8 @@
 #define pdTRUE 1
 #define pdMS_TO_TICKS(x) (x)
 using TickType_t = unsigned;
+static constexpr TickType_t portMAX_DELAY = ~TickType_t{0};
+static constexpr uint32_t kQueryLockTicks = 1;
 using SemaphoreHandle_t = void *;
 struct AcquisitionRuntime { rtl_acq::Sidecar<2> sidecar; rtl_acq::Cursor read_cursor; uint32_t pull_pending_causes=0; uint64_t metadata_drop_bytes=0; };
 struct esp_rtl_sdr_handle {
@@ -15,7 +18,9 @@ struct esp_rtl_sdr_handle {
     rtl_progress::Tracker progress;
     uint8_t *pull_buf; size_t pull_cap;
     std::atomic<size_t> pull_w{0}, pull_r{0};
-    void *pull_mux = reinterpret_cast<void *>(1), *pull_sem = nullptr;
+    std::atomic<uint32_t> pull_generation{0};
+    std::mutex read_reset_mutex;
+    void *pull_mux = &read_reset_mutex, *pull_sem = nullptr;
     bool streaming = true;
     AcquisitionRuntime *acquisition;
     esp_rtl_sdr_acquisition_config_t acquisition_config{};
@@ -28,10 +33,19 @@ struct esp_rtl_sdr_handle {
 static unsigned ticks;
 static unsigned xTaskGetTickCount() { return ticks; }
 static void vTaskDelay(unsigned n) { ticks+=n; }
-static int xSemaphoreTake(void *, unsigned n) { ticks+=n; return pdTRUE; }
-static void xSemaphoreGive(void *) {}
+static std::atomic<bool> blocking_take_started{false};
+static int xSemaphoreTake(void *p, unsigned n) {
+    auto &mutex = *static_cast<std::mutex *>(p);
+    if (!n) return mutex.try_lock() ? pdTRUE : 0;
+    if (n == portMAX_DELAY) blocking_take_started.store(true, std::memory_order_release);
+    mutex.lock();
+    return pdTRUE;
+}
+static void xSemaphoreGive(void *p) { static_cast<std::mutex *>(p)->unlock(); }
 static bool handle_ok(esp_rtl_sdr_handle *h) { return h!=nullptr; }
-struct HandleLock { explicit HandleLock(esp_rtl_sdr_handle *) {} bool ok() { return true; } };
+struct HandleLock { explicit HandleLock(esp_rtl_sdr_handle *, unsigned = 0) {} bool ok() { return true; } };
+static void set_error_unlocked(esp_rtl_sdr_handle *, esp_err_t) {}
+static esp_err_t ensure_pull_ring(esp_rtl_sdr_handle *) { return ESP_OK; }
 static esp_err_t check_not_reentrant(esp_rtl_sdr_handle *) { return ESP_OK; }
 static uint32_t now_ms(){return 1;}
 // ACTUAL_IO_FUNCTIONS
@@ -56,6 +70,7 @@ int main() {
     CHECK(timeline.begin(1,137100000,2400000,2399999,0,ESP_RTL_SDR_ACQ_RETUNE));
     m=timeline.observe(8,20);pull_ring_push(&h,second,8,&m); // only six bytes fit
     CHECK(h.metrics.ring_overrun_bytes==2 && h.metrics.ring_overrun_blocks==1);
+    pull_ring_reset(&h); // tagged old epochs survive legacy reset call sites
     esp_rtl_sdr_sample_meta_t meta{};size_t n=0;
     esp_rtl_sdr_sample_meta_default(&meta);
     CHECK(esp_rtl_sdr_read_ex(&h,out,2,0,&n,&meta)==ESP_OK && n==2 && out[0]==0 && meta.epoch==1);
@@ -108,5 +123,49 @@ int main() {
     }
     producer.join();
     CHECK(received>0 && corruption==0);
+    // Simulate queued or already-dequeued BOTH slots using the same publication
+    // code the delivery task uses. A 0 -> 1 -> 2 change rejects generation 0
+    // even if the programmed rate eventually returns to its initial value.
+    esp_rtl_sdr_handle legacy{};
+    legacy.pull_buf = storage;
+    legacy.pull_cap = sizeof(storage);
+    legacy.state = ESP_RTL_SDR_STATE_STREAMING;
+    legacy.cfg.delivery_mode = ESP_RTL_SDR_DELIVERY_BOTH;
+    const auto previous = legacy.pull_generation.load();
+    pull_ring_publish_slot(&legacy, first, sizeof(first), previous, nullptr);
+    CHECK(pull_ring_used(&legacy) == sizeof(first));
+    pull_ring_reset(&legacy);
+    pull_ring_reset(&legacy);
+    CHECK(pull_ring_used(&legacy) == 0);
+    pull_ring_publish_slot(&legacy, first, sizeof(first), previous, nullptr);
+    CHECK(pull_ring_used(&legacy) == 0 && legacy.metrics.consumer_drops == sizeof(first));
+    const auto current = legacy.pull_generation.load();
+    pull_ring_publish_slot(&legacy, second, sizeof(second), current, nullptr);
+    CHECK(pull_ring_used(&legacy) == sizeof(second));
+
+    // Hold the reset/read fence across a non-blocking read and a blocking
+    // reset; neither may copy data or change either index while held.
+    legacy.read_reset_mutex.lock();
+    esp_err_t read_result = ESP_OK;
+    std::thread reader([&] { read_result = esp_rtl_sdr_read(&legacy,out,sizeof(out),0,&n); });
+    reader.join();
+    const bool reader_waited = read_result == ESP_RTL_SDR_ERR_TIMEOUT && n == 0;
+    blocking_take_started = false;
+    std::thread resetter([&] { pull_ring_reset(&legacy); });
+    while (!blocking_take_started.load(std::memory_order_acquire)) std::this_thread::yield();
+    const bool reset_waited = pull_ring_used(&legacy) == sizeof(second) && legacy.pull_generation.load() == current;
+    legacy.read_reset_mutex.unlock();
+    resetter.join();
+    CHECK(reader_waited && reset_waited);
+    CHECK(pull_ring_used(&legacy) == 0 && legacy.pull_generation.load() == current + 1);
+
+    // The direct READ producer stays lock-free while the worker is waiting
+    // for a control-plane reset. In production the URBs retire before reset.
+    legacy.read_reset_mutex.lock();
+    std::thread direct([&] { pull_ring_push(&legacy, second, sizeof(second), nullptr); });
+    direct.join();
+    legacy.read_reset_mutex.unlock();
+    CHECK(esp_rtl_sdr_read(&legacy,out,sizeof(out),0,&n) == ESP_OK);
+    CHECK(n == sizeof(second) && std::memcmp(second,out,n) == 0);
     std::printf("actual acquisition IO checks=%d\n",checks); return 0;
 }

@@ -111,6 +111,10 @@ int main(){
     reset(h,a,b); h.pause_resubmit=true; h.ctrl_inflight=true; retire_at=2; detach_at=1;
     CHECK(bulk_resume(&h)==ESP_RTL_SDR_ERR_NOT_STREAMING&&!submissions&&h.pause_resubmit&&ownership_visible);
     reset(h,a,b); h.pause_resubmit=true; h.ctrl_inflight=true; retire_at=2; stop_at=1;
-    CHECK(bulk_resume(&h)==ESP_RTL_SDR_ERR_NOT_STREAMING&&!submissions&&h.pause_resubmit&&ownership_visible);
+    CHECK(bulk_resume(&h)==ESP_OK&&submissions==2&&h.live_urbs==2&&!h.pause_resubmit&&ownership_visible);
+    CHECK(h.stop_inflight&&h.streaming&&h.state==ESP_RTL_SDR_STATE_STREAMING);
+    reset(h,a,b); h.pause_resubmit=true; h.ctrl_inflight=true; stop_at=1;
+    CHECK(bulk_resume(&h)==ESP_RTL_SDR_ERR_TIMEOUT&&!submissions&&h.ctrl_inflight&&ownership_visible);
+    CHECK(h.stop_inflight&&!h.streaming&&h.pause_resubmit&&h.state==ESP_RTL_SDR_STATE_FAULT);
     std::puts("actual bulk resubmit/ownership: callback ownership and bounded EP0 retirement passed");
 }

@@ -466,8 +466,7 @@ struct esp_rtl_sdr_handle {
 
     /** Revision-owned frequency/rate requests. Admission is per stream. */
     rtl_control::Mailbox<rtl_control::IdfLock> control_mailbox;
-    /** True when the last stop() deliberately left bias ON; the next start() on the same device restores it.
-     *  Never set by anything else, never persisted: a new handle, reset, detach or error starts with bias OFF. */
+    /** Bias may still be ON after a retained stop or failed GPIO write. Only an owner's ON request is restored. */
     bool bias_kept_across_stop = false;
     /** True while apply_pending_retune() runs (delivery or app task). */
     std::atomic<bool> retune_busy{false};
@@ -2820,7 +2819,9 @@ static esp_err_t bulk_resume(esp_rtl_sdr_handle *h)
         // task too, rather than blocking or recursively pumping its callbacks.
         const bool on_client_task = xTaskGetCurrentTaskHandle() == h->client_task;
         const bool retired = !on_client_task && wait_ctrl_idle(h, retirement_ms);
-        if (!h->streaming || h->device_gone || h->stop_inflight || h->destroying)
+        // A pending stop can time out before acquiring this EP0 window. Until it
+        // owns the window, we must resume the stream or publish a fault.
+        if (!h->streaming || h->device_gone || h->destroying)
             return ESP_RTL_SDR_ERR_NOT_STREAMING;
         if (!retired) {
             bulk_stream_fault(h, ESP_RTL_SDR_ERR_TIMEOUT, "resume control retirement timeout",
@@ -2997,11 +2998,13 @@ static esp_err_t apply_captured_sideband(esp_rtl_sdr_handle *h, const Batch &bat
         err = apply_bias_records(h, bias_en);
         if (err == ESP_OK) {
             h->bias_tee_want = bias_en;
+            h->bias_kept_across_stop = false;
             ESP_LOGI(TAG, "bias-T %s [profile GPIO, async]", bias_en ? "ON" : "OFF");
         } else {
             ESP_LOGW(TAG, "bias-T EP0 failed: %s", esp_rtl_sdr_err_to_name(err));
             rtl_profile_clear_bias_request(h->bias_tee_want);
-            if (live_batch()) (void)run_bias_gpio_records(h, false);
+            // Preserve the OFF obligation until a write confirms the physical switch.
+            h->bias_kept_across_stop = !live_batch() || run_bias_gpio_records(h, false) != ESP_OK;
         }
     }
 
@@ -5206,7 +5209,7 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms
      * detach and any bias error still clear it, so a fresh attachment always starts OFF. */
     const bool bias_was_on = h->bias_kept_across_stop ||
         (h->bias_tee_want && (h->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0);
-    const bool retain_bias = keep_bias && may_retain_bias && bias_was_on && !bias_off_queued;
+    const bool retain_bias = keep_bias && may_retain_bias && bias_was_on && h->bias_tee_want && !bias_off_queued;
     // Keep the marker across drain/OFF failures. A retry then checks the
     // physical switch even if the stream interface was already released.
     h->bias_kept_across_stop = bias_was_on;
@@ -5437,9 +5440,9 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
          * the owner had bias ON: stop() recorded that, and it is restored here (and only if the dongle has bias). */
         if ((handle->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0) {
             const bool restore = handle->bias_kept_across_stop && handle->bias_tee_want;
-            handle->bias_kept_across_stop = false;
             if (!restore) rtl_profile_clear_bias_request(handle->bias_tee_want);
             ret = run_bias_gpio_records(handle, restore);
+            handle->bias_kept_across_stop = ret != ESP_OK;
             if (ret != ESP_OK) { rtl_profile_clear_bias_request(handle->bias_tee_want); break; }
         } else {
             handle->bias_kept_across_stop = false;

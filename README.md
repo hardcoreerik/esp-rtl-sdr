@@ -4,7 +4,7 @@ A standalone RTL-SDR USB Host driver for **ESP32-P4**, written for ESP-IDF.
 
 `esp-rtl-sdr` is a clean-room implementation, not a port or wrapper of `librtlsdr`. It handles supported RTL2832U-based USB receivers and provides raw I/Q samples and hardware controls to ESP32-P4 applications.
 
-**Version:** 0.9.6 (pre-1.0) · **License:** AGPL-3.0-only
+**Version:** 0.99.0 (pre-1.0) · **License:** AGPL-3.0-only
 
 ## Why this project exists
 
@@ -159,7 +159,7 @@ The public API covers device detection and selection, streaming, frequency and s
 - [API design contract](docs/API.md) — threading and lifecycle rules
 - [Usage examples](docs/EXAMPLES.md) — integration recipes
 
-The header is authoritative for the compiled API; the reference tracks version 0.9.6 and is checked for public-symbol coverage in CI.
+The header is authoritative for the compiled API; the reference tracks version 0.99.0 and is checked for public-symbol coverage in CI.
 
 ## Current limitations
 

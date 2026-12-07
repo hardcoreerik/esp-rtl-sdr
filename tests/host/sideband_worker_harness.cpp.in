@@ -43,7 +43,7 @@ struct esp_rtl_sdr_handle {
     struct { uint32_t retune_drain_grace_ms=800; int delivery_mode=0; esp_rtl_sdr_event_cb_t event_cb=nullptr; void* event_ctx=nullptr; } cfg;
 };
 static int drains,tunes,rates,resumes,gains,autos,biases,agcs,widths,failed_epochs,offs;
-static bool drain_ok=true,fail_bias=false,fail_width=false;
+static bool drain_ok=true,fail_bias=false,fail_off=false,fail_width=false;
 static uint32_t last_width;
 static void (*drain_hook)(esp_rtl_sdr_handle*)=nullptr;
 static void (*bias_hook)(esp_rtl_sdr_handle*)=nullptr;
@@ -80,7 +80,7 @@ static int bulk_resume(esp_rtl_sdr_handle*){++resumes;return ESP_OK;}
 static void emit_after_unlock(esp_rtl_sdr_handle*,int e,const void*p,esp_rtl_sdr_event_cb_t cb,void*ctx){cb(e,p,ctx);}
 static int apply_bias_records(esp_rtl_sdr_handle*h,bool){++biases;if(bias_hook)bias_hook(h);return fail_bias?ESP_RTL_SDR_ERR_USB:ESP_OK;}
 static void rtl_profile_clear_bias_request(bool &b){b=false;}
-static int run_bias_gpio_records(esp_rtl_sdr_handle*,bool){++offs;return ESP_OK;}
+static int run_bias_gpio_records(esp_rtl_sdr_handle*,bool){++offs;return fail_off?ESP_RTL_SDR_ERR_USB:ESP_OK;}
 static int apply_tuner_agc_auto_records(esp_rtl_sdr_handle*){++autos;return ESP_OK;}
 static int apply_gain_records(esp_rtl_sdr_handle*,int g,int*out){++gains;*out=g;return ESP_OK;}
 static int apply_rtl_agc_records(esp_rtl_sdr_handle*,bool){++agcs;return ESP_OK;}
@@ -174,6 +174,22 @@ int main(){
     // Applied ON without an OFF request retains the existing public stop policy.
     esp_rtl_sdr_handle retained;CHECK(retained.control_mailbox.open());retained.bias_tee_want=true;
     CHECK(stop_stream_internal(&retained,1000,true)==ESP_OK && retained.bias_kept_across_stop && cleanup_kept_bias && cleanups==3);
+    // Failed OFF + failed fallback: public stop and teardown must keep the claim until OFF succeeds.
+    for (bool public_stop : {false,true}) {
+        esp_rtl_sdr_handle uncertain;
+        CHECK(uncertain.control_mailbox.open());
+        uncertain.bias_tee_want=true;
+        publish(&uncertain,B,0);
+        fail_bias=fail_off=true;
+        const int before=offs;
+        CHECK(apply_pending_sideband_ep0(&uncertain)==ESP_RTL_SDR_ERR_USB && offs==before+1);
+        CHECK(!uncertain.bias_tee_want && uncertain.bias_kept_across_stop);
+        CHECK(stop_stream_internal(&uncertain,1000,public_stop)==ESP_RTL_SDR_ERR_USB && offs==before+2);
+        CHECK(uncertain.iface_claimed && uncertain.bias_kept_across_stop);
+        fail_bias=fail_off=false;
+        CHECK(stop_stream_internal(&uncertain,1000,public_stop)==ESP_OK && offs==before+3);
+        CHECK(!uncertain.iface_claimed && !uncertain.bias_kept_across_stop);
+    }
     // Sideband deferred across endpoint recovery (pre-drain and mid-drain) and detach during failed drain.
     esp_rtl_sdr_handle rec;CHECK(rec.control_mailbox.open());
     publish(&rec,A,1);rec.ep_stall_recover=true;

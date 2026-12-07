@@ -8,6 +8,10 @@ dedicated test board; do not flash an active OrcSDR device. Build:
 
 After confirming power, target, recovery image and an idle serial port, flash
 and monitor with the corresponding build directory and explicit port.
+The Tab5 defaults use the native USB Serial/JTAG port for command input and logs.
+For boards wired to a USB-to-UART bridge, run `idf.py -C examples/p4_retune_benchmark -B build/retune menuconfig`,
+select the board's UART under **Component config → ESP System Settings → Channel for console output**,
+then rebuild and connect the monitor to the bridge port.
 At the serial console send one RUN per boot (reset between runs):
 
     RUN 240000 32768 3 453000000 453012500 100

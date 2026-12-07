@@ -7,8 +7,8 @@ Same discipline as [TheOrc PROJECT_TRUTH](https://github.com/hardcoreerik/TheOrc
 claims need evidence labels; oversell is a bug; retract rather than spin.
 The [status terminology](docs/STATUS_TERMINOLOGY.md) separates implemented device profiles from specific physical acceptance and calibration claims.
 
-Snapshot date: **2026-11-09** (0.9.6 release; hardware evidence retains its original dates)
-Version: **0.9.6** (pre-1.0). Blog V4, V4L, V3c and Nooelec SMArt V5 profiles are implemented, with documented M5Stack Tab5 streaming/control and receiver RF evidence across the OrcSDR and standalone programs. The E4000/XTR profile is likewise **implemented and ESP32-P4 hardware-tested**: dated COM39 records include FM/RDS, multi-rate IQ, physical offset comparisons and bounded restart/hotplug exercises. Complete band, gain, endurance and RF-calibration acceptance remains open, and results from earlier candidate firmware do not certify 0.9.6 in every configuration. Absolute gain calibration, analog passbands, loaded bias-tee current and LF reception at all endpoints are not broadly measured. See the dated evidence entries and [receiver profiles](docs/PROFILES.md); support implementation and measurement coverage are separate claims.
+Snapshot date: **2026-12-06** (v0.99; hardware evidence retains its original dates)
+Version: **0.99.0** (pre-1.0). Blog V4, V4L, V3c and Nooelec SMArt V5 profiles are implemented, with documented M5Stack Tab5 streaming/control and receiver RF evidence across the OrcSDR and standalone programs. The E4000/XTR profile is likewise **implemented and ESP32-P4 hardware-tested**: dated COM39 records include FM/RDS, multi-rate IQ, physical offset comparisons and bounded restart/hotplug exercises. Complete band, gain, endurance and RF-calibration acceptance remains open, and results from earlier candidate firmware do not certify 0.99.0 in every configuration. Absolute gain calibration, analog passbands, loaded bias-tee current and LF reception at all endpoints are not broadly measured. See the dated evidence entries and [receiver profiles](docs/PROFILES.md); support implementation and measurement coverage are separate claims.
 The five active receiver references are [V4](docs/BLOG_V4_PROFILE.md), [V4 Lite](docs/BLOG_V4L_PROFILE.md), [V3/V3c](docs/BLOG_V3_PROFILE.md), [Nooelec SMArt V5](docs/NOOELEC_V5_PROFILE.md) and [E4000/XTR](docs/E4000_PROFILE.md).
 The **E4000 profile is implemented** with model-specific probe, zero-IF tuning, IQ streaming, a captured manual gain ladder and tuner AUTO. The October 31 Tab5 records include FM audio/RDS, multi-rate IQ and bounded offset/lifecycle testing; remaining physical acceptance is explicitly scoped below. **Maintainer-confirmed in OrcSDR (2026-11-04):** E4000 works at frequencies its tuner supports. A dashboard targeting an unreachable band (e.g., AM broadcast without an appropriate converter) may open but OrcSDR does **not** send an invalid tune. This is a valid frequency-capability guard, not a failed integration; no E4000 HF reception is implied.
 
@@ -35,7 +35,7 @@ Open-source honesty: [docs/AI_DEVELOPMENT_DISCLOSURE.md](docs/AI_DEVELOPMENT_DIS
 | Stand-alone re-soak from this tree on P4 | **Still open** — procedure/template ready ([docs/SOAK.md](docs/SOAK.md)); filled log not yet in tree |
 | Full API reference (params/returns/examples) | **Implemented** — [docs/API_REFERENCE.md](docs/API_REFERENCE.md) |
 | Intentional hardware scope documented | **Implemented** — [docs/SCOPE.md](docs/SCOPE.md) |
-| Git tags + published releases | **Implemented** — successive 0.x tags through v0.9.6; [releases](https://github.com/hardcoreerik/esp-rtl-sdr/releases) |
+| Git tags + published releases | **Implemented** — driver tag `v0.99` identifies component version `0.99.0`; [releases](https://github.com/hardcoreerik/esp-rtl-sdr/releases) |
 
 If marketing copy contradicts this table, open a `truth:` issue.
 

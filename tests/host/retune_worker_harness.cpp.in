@@ -33,7 +33,7 @@ struct esp_rtl_sdr_handle {
     bool destroying=false,uninstall_active=false;
     std::atomic<int32_t> freq_correction_ppm{0};
     std::atomic<uint32_t> hf_direct_min_hz{0},hf_direct_requested_min_hz{0};
-    bool bias_tee_want=false,rtl_agc_want=false,tuner_auto_applied=false;
+    bool bias_tee_want=false,bias_kept_across_stop=false,rtl_agc_want=false,tuner_auto_applied=false;
     int gain_tenth_db=0;
     esp_rtl_sdr_gain_mode_t gain_mode=ESP_RTL_SDR_GAIN_MODE_MANUAL;
     uint32_t preferred_frequency_hz=100,preferred_sample_rate_sps=240000,requested_sample_rate_sps=240000,e4000_rate_sps=0,bandwidth_requested_hz=0;

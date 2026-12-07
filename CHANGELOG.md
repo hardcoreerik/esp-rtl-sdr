@@ -1,5 +1,11 @@
 # Changelog — esp-rtl-sdr
 
+## 0.99.0 (Git tag `v0.99`)
+
+Use the Git ref `v0.99` to pin this driver. The component manifest and runtime version API report `0.99.0`.
+
+This version includes streaming retune recovery, fences queued IQ across live rate changes, and includes the opt-in P1 EP0 execution path. Synchronous tuning remains the default. The Tab5 measurements below identify the revisions exercised on hardware.
+
 ## P1 EP0 research candidate (unreleased)
 
 - Add opt-in EP0 instrumentation, bounded USB client-loop dispatch and two prepared V4/V4L benchmark slots. Production defaults are unchanged. That research candidate carried no hardware qualification or retune latency claim.

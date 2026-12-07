@@ -20,12 +20,17 @@ struct esp_rtl_sdr_handle {
     esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
     esp_err_t last_error=ESP_OK;
     esp_rtl_sdr_config_t cfg{};
+    esp_rtl_sdr_device_info_t info{};
+    struct Candidate { unsigned addr{}; esp_rtl_sdr_device_info_t info{}; } candidates[2]{};
+    size_t preferred_device_index=0,candidate_count=2;
+    char preferred_serial[32]{};
+    unsigned open_addr=1;
     esp_rtl_sdr_metrics_t metrics{};
     void *dev=reinterpret_cast<void*>(1),*client=reinterpret_cast<void*>(2),*bulk=reinterpret_cast<void*>(3),*bulk_done_sem=nullptr;
 };
-static unsigned released,freed,cleaned,ring_reset,stopped;
+static unsigned released,freed,cleaned,ring_reset,stopped,bias_off_calls,device_closes,device_opens;
 static bool drain_ok,cleanup_timeout;
-static esp_err_t release_result;
+static esp_err_t release_result,bias_result;
 static int64_t now;
 using esp_rtl_sdr_handle_t=esp_rtl_sdr_handle*;
 static bool handle_ok(esp_rtl_sdr_handle*h){return h!=nullptr;}
@@ -43,6 +48,14 @@ static esp_err_t usb_host_interface_release(void*,void*,int){++released;return r
 static void free_bulk_pool(esp_rtl_sdr_handle*h){++freed;h->bulk=nullptr;}
 static void pull_ring_reset(esp_rtl_sdr_handle*){++ring_reset;}
 static void event(esp_rtl_sdr_event_t,const void*,void*){}
+static esp_err_t run_bias_gpio_records(esp_rtl_sdr_handle*,bool enable){if(!enable)++bias_off_calls;return bias_result;}
+static void rebuild_candidate_list(esp_rtl_sdr_handle*){}
+static bool close_opened_device(esp_rtl_sdr_handle*h){++device_closes;h->dev=nullptr;return true;}
+static void clear_profile_runtime_state(esp_rtl_sdr_handle*h){h->device_caps=0;}
+static void open_selected_candidate(esp_rtl_sdr_handle*h,bool){
+    ++device_opens;h->open_addr=h->candidates[h->preferred_device_index].addr;
+    h->info=h->candidates[h->preferred_device_index].info;h->dev=h;
+}
 static void emit_after_unlock(esp_rtl_sdr_handle*,esp_rtl_sdr_event_t,const void*,esp_rtl_sdr_event_cb_t,void*){++stopped;}
 // ACTUAL_STOP_RESET
 #define CHECK(x) do{if(!(x)){std::printf("FAIL %d: %s\n",__LINE__,#x);return 1;}}while(0)
@@ -53,7 +66,14 @@ static void clear(esp_rtl_sdr_handle&h){
     (void)h.control_mailbox.publish(epoch,rtl_control::Kind::Rate,240000);
     h.ep0_sideband_busy=false;h.ctrl_inflight=false;h.start_inflight=false;h.streaming=true;h.pause_resubmit=false;h.device_gone=false;h.iface_claimed=true;
     h.state=ESP_RTL_SDR_STATE_STREAMING;h.live_urbs=2;h.bulk=reinterpret_cast<void*>(3);h.cfg.event_cb=event;
-    released=freed=cleaned=ring_reset=stopped=0;drain_ok=true;cleanup_timeout=false;release_result=ESP_OK;now=0;
+    released=freed=cleaned=ring_reset=stopped=bias_off_calls=device_closes=device_opens=0;
+    drain_ok=true;cleanup_timeout=false;release_result=bias_result=ESP_OK;now=0;
+    h.bias_kept_across_stop=h.bias_tee_want=false;
+    h.dev=&h; h.device_caps=0;
+    h.open_addr=1;h.preferred_device_index=0;h.preferred_serial[0]=0;
+    h.candidates[0].addr=1;h.candidates[1].addr=2;
+    std::strcpy(h.candidates[0].info.serial,"A");std::strcpy(h.candidates[1].info.serial,"B");
+    h.info=h.candidates[0].info;
 }
 int main(){
     esp_rtl_sdr_handle h;
@@ -90,5 +110,38 @@ int main(){
     h.stop_inflight=true; CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_BUSY);
     h.stop_inflight=false;
     clear(h); h.device_gone=true; CHECK(esp_rtl_sdr_stop(&h,1000)==ESP_OK && !cleaned);
+    // Public stop preserves bias on the current dongle. Reset propagates OFF
+    // failure without forgetting the retry or freeing the attached dongle.
+    clear(h); h.bias_tee_want=true; h.device_caps=ESP_RTL_SDR_CAP_BIAS_TEE;
+    CHECK(esp_rtl_sdr_stop(&h,1000)==ESP_OK && h.bias_kept_across_stop && !h.iface_claimed && !bias_off_calls);
+    bias_result=ESP_RTL_SDR_ERR_USB;
+    CHECK(esp_rtl_sdr_reset(&h)==ESP_RTL_SDR_ERR_USB && h.dev && h.bias_kept_across_stop && h.bias_tee_want && bias_off_calls==1);
+    bias_result=ESP_OK;
+    CHECK(esp_rtl_sdr_reset(&h)==ESP_OK && !h.bias_kept_across_stop && !h.bias_tee_want && bias_off_calls==2);
+    // Both selection APIs leave the same-device switch alone, and refuse to
+    // release the previous claim when the OFF write cannot be verified.
+    for (bool by_serial : {false,true}) {
+        clear(h); h.bias_tee_want=true; h.device_caps=ESP_RTL_SDR_CAP_BIAS_TEE;
+        CHECK(esp_rtl_sdr_stop(&h,1000)==ESP_OK && h.bias_kept_across_stop);
+        const auto select=[&](size_t index) {
+            return by_serial?esp_rtl_sdr_select_device_serial(&h,index?"B":"A"):esp_rtl_sdr_select_device(&h,index);
+        };
+        CHECK(select(0)==ESP_OK && h.bias_kept_across_stop && !bias_off_calls && !device_closes);
+        bias_result=ESP_RTL_SDR_ERR_USB;
+        CHECK(select(1)==ESP_RTL_SDR_ERR_USB && h.open_addr==1 && h.preferred_device_index==0 &&
+              h.bias_kept_across_stop && bias_off_calls==1 && !device_closes && !device_opens);
+        bias_result=ESP_OK;
+        CHECK(select(1)==ESP_OK && h.open_addr==2 && !h.bias_kept_across_stop && !h.bias_tee_want &&
+              bias_off_calls==2 && device_closes==1 && device_opens==1);
+    }
+    // Uninstall's stopped-stream cleanup performs the OFF even without an
+    // interface claim and retains enough state to retry after a write failure.
+    clear(h); h.bias_tee_want=true; h.device_caps=ESP_RTL_SDR_CAP_BIAS_TEE;
+    CHECK(esp_rtl_sdr_stop(&h,1000)==ESP_OK && h.bias_kept_across_stop && !h.iface_claimed);
+    bias_result=ESP_RTL_SDR_ERR_TIMEOUT;
+    CHECK(stop_stream_internal(&h,1000,false)==ESP_RTL_SDR_ERR_TIMEOUT &&
+          h.bias_kept_across_stop && h.bias_tee_want && bias_off_calls==1);
+    bias_result=ESP_OK;
+    CHECK(stop_stream_internal(&h,1000,false)==ESP_OK && !h.bias_kept_across_stop && !h.bias_tee_want && bias_off_calls==2);
     std::puts("actual stop/reset: drain failure, control ownership, release rejection, retry and reset fences passed");
 }

@@ -198,7 +198,8 @@ Path(sys.argv[1]).with_name("test_actual_smoke.cpp").write_text(
 uninstall = function(source, "esp_err_t esp_rtl_sdr_uninstall(")
 template = (root / "tests/host/uninstall_harness.cpp.in").read_text()
 Path(sys.argv[1]).with_name("test_actual_uninstall.cpp").write_text(
-    template.replace("// ACTUAL_UNINSTALL", uninstall))
+    template.replace("// ACTUAL_UNINSTALL", uninstall)
+            .replace("// ACTUAL_RETAINED_BIAS", function(source, "static esp_err_t clear_retained_bias(")))
 
 stream_start = source.index("esp_err_t esp_rtl_sdr_start(")
 allocation_start = min(source.index("        ret = alloc_bulk_pool(handle", stream_start),

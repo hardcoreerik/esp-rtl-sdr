@@ -2302,12 +2302,26 @@ static esp_err_t run_bias_gpio_records(esp_rtl_sdr_handle *h, bool enable)
     return run_records(h, records, std::size(records));
 }
 
-static void run_cleanup_best_effort(esp_rtl_sdr_handle *h, bool keep_bias = false)
+/* Call under lifecycle/EP0 exclusion, while the USB client's event pump is
+ * alive. A failed control write must not discard the state needed to retry. */
+static esp_err_t clear_retained_bias(esp_rtl_sdr_handle *h)
+{
+    if (!h->bias_kept_across_stop) return ESP_OK;
+    if (h->dev && !h->device_gone && (h->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0) {
+        const esp_err_t err = run_bias_gpio_records(h, false);
+        if (err != ESP_OK && (!h->device_gone || h->ctrl_inflight.load(std::memory_order_acquire))) return err;
+    }
+    h->bias_kept_across_stop = false;
+    rtl_profile_clear_bias_request(h->bias_tee_want);
+    return ESP_OK;
+}
+
+static void run_cleanup_best_effort(esp_rtl_sdr_handle *h, bool skip_bias)
 {
     if (h == nullptr) {
         return;
     }
-    if ((h->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0 && !(keep_bias && h->bias_tee_want)) {
+    if ((h->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0 && !skip_bias) {
         (void)run_bias_gpio_records(h, false);
     }
     if (h->profile == RtlProfileId::BlogV3 || h->profile == RtlProfileId::BlogV4L) {
@@ -4764,7 +4778,7 @@ esp_err_t esp_rtl_sdr_uninstall(esp_rtl_sdr_handle_t handle)
         return err;
     };
     usb_fault_guard_disarm();
-    // Workers must remain alive to deliver pending USB completions on a failed drain.
+    // Keep the event pump alive through drain and any retained bias OFF write.
     if (handle->tasks_run) {
         const esp_err_t stopped = stop_stream_internal(handle, ESP_RTL_SDR_DEFAULT_STOP_TIMEOUT_MS);
         if (stopped != ESP_OK) return retain(stopped);
@@ -4784,13 +4798,6 @@ esp_err_t esp_rtl_sdr_uninstall(esp_rtl_sdr_handle_t handle)
     if (handle->live_urbs != 0 || handle->ctrl_inflight.load(std::memory_order_acquire)) {
         return retain(ESP_RTL_SDR_ERR_TIMEOUT);
     }
-    /* A stop() that kept bias ON must not outlive the handle: cut it before the device is closed. */
-    if (handle->bias_kept_across_stop && handle->dev != nullptr &&
-        (handle->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0) {
-        (void)run_bias_gpio_records(handle, false);
-    }
-    handle->bias_kept_across_stop = false;
-    rtl_profile_clear_bias_request(handle->bias_tee_want);
     if (!close_opened_device(handle)) return retain(ESP_ERR_INVALID_STATE);
     retry_deferred_closes(handle);
     for (auto dev : handle->deferred_close) {
@@ -5178,9 +5185,13 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms
     /* keep_bias (public stop only): bias is the owner's accessory switch (an LNA), not part of the stream. A
      * stop/start on the same attached dongle leaves it as the owner set it. Uninstall, a failed start, reset,
      * detach and any bias error still clear it, so a fresh attachment always starts OFF. */
-    h->bias_kept_across_stop = keep_bias && may_retain_bias && h->bias_tee_want && !bias_off_queued &&
-                               (h->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0;
-    if (!h->bias_kept_across_stop) rtl_profile_clear_bias_request(h->bias_tee_want);
+    const bool bias_was_on = h->bias_kept_across_stop ||
+        (h->bias_tee_want && (h->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0);
+    const bool retain_bias = keep_bias && may_retain_bias && bias_was_on && !bias_off_queued;
+    // Keep the marker across drain/OFF failures. A retry then checks the
+    // physical switch even if the stream interface was already released.
+    h->bias_kept_across_stop = bias_was_on;
+    if (!bias_was_on) rtl_profile_clear_bias_request(h->bias_tee_want);
     h->bandwidth_applied_valid = false;
     h->bandwidth_requested_hz = 0;
 
@@ -5217,8 +5228,12 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms
         cleanup_error = ESP_RTL_SDR_ERR_TIMEOUT;
         RTL_LOGW(h, "stop: control transfer still outstanding; retain interface");
     }
+    if (cleanup_error == ESP_OK && bias_was_on && !retain_bias) {
+        // This also handles uninstall after public stop released the interface.
+        cleanup_error = clear_retained_bias(h);
+    }
     if (cleanup_error == ESP_OK && h->iface_claimed && h->dev != nullptr) {
-        if (!h->device_gone) run_cleanup_best_effort(h, h->bias_kept_across_stop);
+        if (!h->device_gone) run_cleanup_best_effort(h, bias_was_on);
         if (h->ctrl_inflight.load(std::memory_order_acquire)) {
             cleanup_error = ESP_RTL_SDR_ERR_TIMEOUT;
             RTL_LOGW(h, "stop: cleanup control still outstanding; retain interface");
@@ -5742,6 +5757,7 @@ esp_err_t esp_rtl_sdr_reset(esp_rtl_sdr_handle_t handle)
     if (!lk.ok()) {
         return ESP_RTL_SDR_ERR_TIMEOUT;
     }
+    if (handle->destroying || handle->uninstall_active) return ESP_RTL_SDR_ERR_BUSY;
     if (handle->state == ESP_RTL_SDR_STATE_STREAMING ||
         handle->state == ESP_RTL_SDR_STATE_STOPPING ||
         handle->state == ESP_RTL_SDR_STATE_STARTING) {
@@ -5757,6 +5773,16 @@ esp_err_t esp_rtl_sdr_reset(esp_rtl_sdr_handle_t handle)
         handle->start_inflight.load(std::memory_order_acquire) || handle->stop_inflight || handle->device_gone) {
         set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
         return ESP_RTL_SDR_ERR_BUSY;
+    }
+    const esp_err_t reentrant = check_not_reentrant(handle);
+    if (reentrant != ESP_OK) {
+        set_error_unlocked(handle, reentrant);
+        return reentrant;
+    }
+    const esp_err_t bias_off = clear_retained_bias(handle);
+    if (bias_off != ESP_OK) {
+        set_error_unlocked(handle, bias_off);
+        return bias_off;
     }
     /* live_urbs==0 but pool still allocated (e.g. odd FAULT path): free it. */
     if (handle->bulk != nullptr) {
@@ -6362,6 +6388,21 @@ esp_err_t esp_rtl_sdr_get_candidate_identity(esp_rtl_sdr_handle_t handle, size_t
     return ESP_OK;
 }
 
+/* Caller holds the API lock and has ruled out streaming/start/stop. */
+static esp_err_t close_for_device_replacement(esp_rtl_sdr_handle *h)
+{
+    if (h->device_gone || h->ep0_sideband_busy || h->retune_busy ||
+        h->ctrl_inflight.load(std::memory_order_acquire) || h->live_urbs != 0)
+        return ESP_RTL_SDR_ERR_BUSY;
+    const esp_err_t bias_off = clear_retained_bias(h);
+    if (bias_off != ESP_OK) return bias_off;
+    if (!close_opened_device(h)) return ESP_RTL_SDR_ERR_BUSY;
+    clear_profile_runtime_state(h);
+    h->info = {};
+    h->info.present = false;
+    return ESP_OK;
+}
+
 esp_err_t esp_rtl_sdr_select_device(esp_rtl_sdr_handle_t handle, size_t index)
 {
     if (!handle_ok(handle)) {
@@ -6393,22 +6434,19 @@ esp_err_t esp_rtl_sdr_select_device(esp_rtl_sdr_handle_t handle, size_t index)
             set_error_unlocked(handle, ESP_RTL_SDR_ERR_BAD_DEVICE);
             return ESP_RTL_SDR_ERR_BAD_DEVICE;
         }
+        const bool already_open = handle->dev && handle->open_addr == handle->candidates[index].addr;
+        if (handle->dev && !already_open) {
+            const esp_err_t closed = close_for_device_replacement(handle);
+            if (closed != ESP_OK) {
+                set_error_unlocked(handle, closed);
+                return closed;
+            }
+        }
         handle->preferred_device_index = index;
         handle->preferred_serial[0] = '\0';
-
-        if (handle->dev != nullptr && handle->open_addr == handle->candidates[index].addr) {
+        if (already_open) {
             set_error_unlocked(handle, ESP_OK);
             return ESP_OK;
-        }
-        if (handle->dev != nullptr) {
-            if (handle->device_gone || handle->start_inflight ||
-                handle->ep0_sideband_busy || !close_opened_device(handle)) {
-                set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
-                return ESP_RTL_SDR_ERR_BUSY;
-            }
-            clear_profile_runtime_state(handle);
-            handle->info = {};
-            handle->info.present = false;
         }
         open_selected_candidate(handle, false); /* no callback under lock */
         if (handle->dev == nullptr || handle->device_gone) {
@@ -6469,22 +6507,19 @@ esp_err_t esp_rtl_sdr_select_device_serial(esp_rtl_sdr_handle_t handle, const ch
             set_error_unlocked(handle, ESP_RTL_SDR_ERR_BAD_DEVICE);
             return ESP_RTL_SDR_ERR_BAD_DEVICE;
         }
+        const bool already_open = handle->dev && std::strcmp(handle->info.serial, serial) == 0;
+        if (handle->dev && !already_open) {
+            const esp_err_t closed = close_for_device_replacement(handle);
+            if (closed != ESP_OK) {
+                set_error_unlocked(handle, closed);
+                return closed;
+            }
+        }
         std::snprintf(handle->preferred_serial, sizeof(handle->preferred_serial), "%s", serial);
         handle->preferred_device_index = idx;
-
-        if (handle->dev != nullptr && std::strcmp(handle->info.serial, serial) == 0) {
+        if (already_open) {
             set_error_unlocked(handle, ESP_OK);
             return ESP_OK;
-        }
-        if (handle->dev != nullptr) {
-            if (handle->device_gone || handle->start_inflight ||
-                handle->ep0_sideband_busy || !close_opened_device(handle)) {
-                set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
-                return ESP_RTL_SDR_ERR_BUSY;
-            }
-            clear_profile_runtime_state(handle);
-            handle->info = {};
-            handle->info.present = false;
         }
         open_selected_candidate(handle, false);
         if (handle->dev == nullptr || handle->device_gone) {

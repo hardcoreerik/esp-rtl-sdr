@@ -10,6 +10,8 @@ side_start = source.index("static esp_err_t apply_pending_sideband_ep0(esp_rtl_s
 side_end = source.index("// Caller holds API lock. No USB", side_start)
 stop_start = source.index("static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms, bool keep_bias)\n{")
 stop_end = source.index("\n}\n", stop_start) + 3
-workers = source[retune_start:retune_end] + source[side_start:side_end] + source[stop_start:stop_end]
+bias_start = source.index("static esp_err_t clear_retained_bias(")
+bias_end = source.index("\n}",bias_start)+2
+workers = source[bias_start:bias_end] + "\n" + source[retune_start:retune_end] + source[side_start:side_end] + source[stop_start:stop_end]
 template = (root / "tests/host/sideband_worker_harness.cpp.in").read_text(encoding="utf-8")
 Path(sys.argv[1]).write_text(template.replace("// ACTUAL_CONTROL_WORKERS", workers), encoding="utf-8")

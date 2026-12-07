@@ -165,7 +165,8 @@ int main(){
     fail_bias=false;bias_hook=nullptr;
     // Actual stop worker: pending OFF wins over retained applied ON.
     esp_rtl_sdr_handle off;CHECK(off.control_mailbox.open());off.bias_tee_want=true;publish(&off,B,0);
-    CHECK(stop_stream_internal(&off,1000,true)==ESP_OK && !off.bias_tee_want && !off.bias_kept_across_stop && !cleanup_kept_bias);
+    const auto offs_before=offs;
+    CHECK(stop_stream_internal(&off,1000,true)==ESP_OK && !off.bias_tee_want && !off.bias_kept_across_stop && offs==offs_before+1);
     CHECK(!off.control_mailbox.pending() && !off.control_mailbox.epoch());
     // Pending ON must not energize a previously OFF accessory on the next start.
     esp_rtl_sdr_handle on;CHECK(on.control_mailbox.open());publish(&on,B,1);

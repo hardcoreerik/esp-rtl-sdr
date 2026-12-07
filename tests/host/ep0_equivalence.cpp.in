@@ -56,11 +56,11 @@ struct esp_rtl_sdr_handle {
     usb_transfer_t x{}, *ctrl_xfer=&x;
     rtl_control::Mailbox<std::mutex> control_mailbox;
     RtlProfileId profile=RtlProfileId::BlogV4L;
-    uint32_t tuner_reg_known{},last_lo_hz{},last_pll_if_hz{},hf_direct_min_hz{};
+    uint32_t tuner_reg_known{},last_lo_hz{},last_pll_if_hz{};
     uint8_t tuner_reg_val[32]{},tuner_reg05_low_bits{},tuner_reg07{};
     esp_rtl_sdr_gain_mode_t gain_mode=ESP_RTL_SDR_GAIN_MODE_AUTO;
     std::atomic<int> freq_correction_ppm{0};
-    std::atomic<uint32_t> sample_rate_sps{240000},hf_direct_requested_min_hz{0};
+    std::atomic<uint32_t> sample_rate_sps{240000},hf_direct_min_hz{0},hf_direct_requested_min_hz{0};
     unsigned ep_recoveries{};
     bool control_configuration_certain=true,bias_tee_want=false,frontend_applied_valid=false;
     void *acquisition=this;

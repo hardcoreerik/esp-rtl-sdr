@@ -1,6 +1,6 @@
 # esp_rtl_sdr — API Reference
 
-> **Version tracked:** `0.9.6` (see `ESP_RTL_SDR_VERSION_*` in [`include/esp_rtl_sdr.h`](../include/esp_rtl_sdr.h))
+> **Version tracked:** `0.99.0` (see `ESP_RTL_SDR_VERSION_*` in [`include/esp_rtl_sdr.h`](../include/esp_rtl_sdr.h))
 > **Header of record:** [`include/esp_rtl_sdr.h`](../include/esp_rtl_sdr.h)  
 > **Design contract (invariants, ABI growth):** [`API.md`](API.md)  
 > **What works on hardware right now:** [`../PROJECT_TRUTH.md`](../PROJECT_TRUTH.md) wins on any claim conflict.
@@ -976,7 +976,7 @@ In-stream LO change. **Drains bulk URBs → EP0 tune → resubmit.** Never EP0 w
 
 | Caller | Behavior |
 |---|---|
-| App task | Applies on calling task; may block briefly while URBs drain |
+| App task | Normally applies on the calling task. If endpoint recovery interrupts drain, the request stays queued for the delivery task. Observe EVT_RETUNED or matching acquisition metadata for completion. |
 | Event callback | **Queues** only; returns `ESP_OK`; delivery task applies later; emits `EVT_RETUNED` |
 | Coalescing | Newer pending retune replaces target LO |
 
@@ -1849,3 +1849,137 @@ The driver logs shrinkage and approximate buffering duration. Explicit sizes
 are tried unchanged and return `ESP_ERR_NO_MEM` on failure. CALLBACK does not
 allocate a pull ring; READ and BOTH do. USB DMA buffers still use IDF's allocator
 and capability/cache rules; this change does not move DMA memory into PSRAM.
+
+### Experimental scanner acquisition metadata
+
+See [Scanner acquisition contract](SCANNER_ACQUISITION_CONTRACT.md) for esp_rtl_sdr_retune_timing_t, tuning_generation, settling_guard_us and the guard flags. These structures require consumers to rebuild against the same header. Guard-passed is not a physical RF-validity assertion.
+
+### Live sample-rate change (merged scanner dependency)
+
+esp_rtl_sdr_set_sample_rate_live(handle, sample_rate_sps) changes an active stream through the drained retune transaction. See the public header for the full contract.
+
+### Retune drain reliability policy
+
+The retune_drain_grace_ms field is now a diagnostic threshold, not cancellation authorization. Normal retunes, live rate changes and sideband controls wait for natural completion up to 800 ms. See [retune USB reliability](RETUNE_USB_RELIABILITY.md).
+
+### Acquisition progress watchdog (P0)
+
+Use esp_rtl_sdr_get_progress() with esp_rtl_sdr_progress_t and set struct_size
+to sizeof the output. esp_rtl_sdr_progress_state_t distinguishes idle,
+transition, recovering, detached, waiting, healthy, backpressure,
+no consumer and fault. esp_rtl_sdr_progress_fault_t latches no outstanding
+URBs, no USB completions, or no nonempty IQ completions until next start.
+Counters and boot-relative millisecond timestamps are independent snapshots,
+not transactional; count zero means unavailable. Subtract timestamps modulo
+2^32 for short intervals. last_poll_ms lets applications detect stale polling.
+
+The steady-state deadline is max(2000 ms, four full transfer pools at the
+configured rate plus 500 ms). Deliberate drain/start/stop/recovery suppress
+faulting and rearm the deadline. The watchdog does not cancel, clear, reset,
+or resubmit transfers. It marks FAULT and stops further resubmission.
+Delivery backpressure and absent consumers are diagnostic, not USB faults.
+Pull publish does not prove app read, callback return does not prove decode,
+and nonempty IQ does not prove guard-passed RF or continuous samples.
+Repeated transitions can defer stall detection; blocked workers/API admission
+can defer polling. Hardware scheduling and false-positive testing remain open.
+
+```c
+esp_rtl_sdr_progress_t p = {0};
+p.struct_size = sizeof(p);
+esp_err_t err = esp_rtl_sdr_get_progress(handle, &p);
+```
+
+No changes to existing public struct layouts. Rebuild with the new header
+to use the additional API. No serial command is added by this driver API.
+
+### USB recovery metadata
+
+ESP_RTL_SDR_ACQ_RECOVERY marks first consumer delivery of a recovery epoch
+after retirement, endpoint clear and successful FIFO reset. Tuning generation
+is retained, epoch advances, unknown loss is signalled, and the configured
+guard restarts. See SCANNER_ACQUISITION_CONTRACT.md. No public struct size
+change. Failed boundary establishment leaves FAULT, with no resubmission.
+
+### Transport fault and counter details
+
+esp_rtl_sdr_transport_fault_t classifies faults produced by bulk_stream_fault:
+watchdog, natural drain deadline, resume ownership/interruption/submission/
+completion, recovery limit/flush/retirement/detach/clear/boundary.
+transport_error is its associated esp_err_t. Both latch until next stream
+start; NONE does not exclude nontransport startup/stop/control faults.
+Successful USB completion count includes empty successful completions;
+iq_count requires at least one full pair of observed bytes. Failed
+completion count excludes cancellations; timeouts are a subset of failures.
+Cancellations include intentional stop/drain cancellations. Failed submit
+counts rejected initial/resume/resubmit submissions. Retirement counts
+callbacks relinquishing an owned URB without resubmission (not failed-submit
+reservation rollback). Recovery attempts count entered flush sequences,
+resume count means the pool was accepted, not that valid RF resumed, and
+failure count means an entered sequence failed. Limit refusals have a
+distinct fault code, not an additional attempt. Snapshot fields may be
+sampled at different instants. All counters wrap modulo 2^32.
+
+Recompile consumers of the unreleased progress struct at this revision:
+struct_size must match exactly. Existing pre-progress public types remain
+unchanged. The byte-associated metadata API remains the authority for
+epoch, tuning generation, and per-consumer loss and guard classification.
+
+**Research branch control ownership:** all seven live controls use latest-value coalescing per stream generation. A queued or busy return of ESP_OK is acceptance, not proof that a particular revision reached hardware. Retune/rate takes priority; AUTO and manual ladder explicitly supersede one another. A rate request supersedes older width requests; a later compatible width may follow the new rate. Route changes may cancel captured incompatible controls; newer requests survive an old completion. Stop/reset/attachment retirement cancel pending controls. Sideband setters require a successfully started streaming session and reject stop/uninstall/detach admission. Gain/mode and RTL AGC requested getters use last accepted values within the active stream, not hardware readback. Bias and bandwidth getters prefer pending requests, falling back to the retained/applied shadow after terminal outcomes. An unapplied bias ON does not survive stop; a pending OFF prevents bias retention. A successful already-applied ON may still be retained by public stop. Existing acquisition metadata and events remain necessary for configuration certainty; full applied-state synchronization and native qualification are pending.
+
+### P0 lifecycle and query candidate (not qualified)
+
+Fault, observed detach and uninstall close the current mailbox generation; stale completions cannot acknowledge newer work. Start opens admission only after the STARTING-to-STREAMING transition and a guarded lifecycle predicate. Live rate requests preserve original and quantized values separately. Requested getters remain shadows, not hardware readback. Applied compound queries may return ESP_RTL_SDR_ERR_BUSY while an EP0 operation owns the control path; retry outside callbacks. Legacy callback IQ with uncertain configuration carries ESP_RTL_SDR_IQ_FLAG_CONTROL_UNCERTAIN and zero frequency_hz; capture metadata likewise marks uncertainty. Consumers must reject uncertain RF labels. Untagged raw reads cannot convey that metadata. Callback ownership permits overlapping callback invocations; external owners must quiesce API users before destroying a handle. Callback total ordering and hardware verification remain open.
+
+### P0 integrated research candidate (unreleased)
+The revision mailbox has eight live control slots including PPM. PPM updates
+are accepted independently of RF frequency and captured by the retune owner.
+HF direct threshold is a requested preference, captured at start/retune;
+its getter is not hardware readback. Compatible captured sideband work is
+serviced before resume in a successful retune window; new publications wait
+for another window. A failed rate write remains uncertain after an RF-only
+success; reprogram rate successfully before trusting rate metadata.
+RATE_CHANGED/RETUNED completion ownership persists through callbacks, with
+EP0 released. Stop may return BUSY during that completion, and must be
+retried outside callbacks. Unrelated events are not globally ordered.
+Host and IDF 5.5.4 compile gates passed; IDF 6.1 and physical qualification
+are still outstanding. Acceptance is not proof of applied configuration.
+
+
+The install and stream configuration validators inspect delivery mode and preset before using their values. Invalid numeric representations return ESP_ERR_INVALID_ARG.
+
+### P1 opt-in benchmark functions
+
+`esp_rtl_sdr_p1.h` declares the experimental `rtl_p1_configure` (idle only),
+`rtl_p1_prepare` and `rtl_p1_execute` (handle-owned slot),
+`rtl_p1_stats` and `rtl_p1_trace` (bounded diagnostics). These are not part
+of the stable driver ABI. For eligibility, stale-plan handling and the
+difference between accepted and applied controls, see
+[prepared plans](research/P1_PREPARED_RETUNE_PLANS.md). `SYNC` remains the
+default executor; `PROGRAM` is opt-in. See the [P1 qualification report](research/P1_TAB5_QUALIFICATION_2026-12-06.md)
+for the integrated Tab5 result and limits.
+
+`rtl_p1_stats_t` contains `attempts`, `kept`, `programs`, `submissions`,
+`waits`, `plan_hits`, `plans_bytes`, `handle_bytes`, `sequence`, `completed`,
+`result` and `waiter_us`. `rtl_ep0_trace_t` contains monotonic host timestamps
+(`prepare`, `submit`, `submitted`, `callback`, `retire`, `dispatch`), sequence,
+result/USB status, control `value`/`index`/`length`/`operation`, request type,
+request, attempt and up to eight payload bytes. A zero timestamp means that
+stage was not observed; these are host observations, not USB-wire or RF
+timestamps. Trace storage is bounded, so an old ordinal may return
+`ESP_ERR_NOT_FOUND`.
+
+Each function returns `esp_err_t` and takes an `esp_rtl_sdr_handle_t` as its first argument.
+
+| Function and arguments | When to use it | Observable result |
+|---|---|---|
+| `rtl_p1_configure(h, bool engine, bool trace)` | IDLE, before start. Set the flags independently. | Enables grouped dispatch and/or bounded tracing on this handle. |
+| `rtl_p1_prepare(h, unsigned slot, uint32_t rf_hz)` | STREAMING on an eligible V4/V4L. Use slot 0 or 1. The 2.4 and 2.56 MS/s measured-bandwidth paths are excluded. | Normalizes RF and saves PLL calculations bound to this attachment, stream and configuration. |
+| `rtl_p1_execute(h, unsigned slot)` | Submit a frequency through the mailbox. Re-prepare after invalidation. | A stale slot returns `ESP_ERR_INVALID_STATE`. Confirm application with acquisition generation, frequency and RF evidence. |
+| `rtl_p1_stats(h, rtl_p1_stats_t *out, bool clear)` | Read between control windows; retry a busy snapshot. | Returns pre-clear values. Clearing resets the trace ring and program/submission/wait/hit counters. `attempts` counts recorded trace attempts and can be zero during quiet execution. |
+| `rtl_p1_trace(h, uint64_t ordinal, rtl_ep0_trace_t *out)` | After enabling trace, enumerate `[attempts - kept, attempts)` from a snapshot. | Copies one record. Evicted or out-of-range ordinals return `ESP_ERR_NOT_FOUND`. Clearing the ring restarts ordinals. |
+
+Call order is `rtl_p1_configure` while IDLE, normal start, optional
+`rtl_p1_prepare` while STREAMING, then `rtl_p1_execute`; `rtl_p1_stats` and
+`rtl_p1_trace` are diagnostic reads. Only two handle-owned plan slots exist.
+Prepared plans are restricted to supported Blog V4/V4L conditions and become
+invalid when their captured epoch/configuration is no longer current.

@@ -1,0 +1,108 @@
+#include "esp_rtl_sdr.h"
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+#define ESP_FAIL -1
+#define pdTRUE 1
+#define pdMS_TO_TICKS(x) (x)
+#define RTL_LOGE(...) ((void)0)
+template<class... Args> static void ignore_debug(Args&&...) {}
+#define RTL_LOGD(...) ignore_debug(__VA_ARGS__)
+#define RTL_LOGW(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define USB_BM_REQUEST_TYPE_DIR_IN 0x80
+using TickType_t = unsigned;
+using usb_device_handle_t = void *;
+enum { USB_TRANSFER_STATUS_COMPLETED, USB_TRANSFER_STATUS_STALL };
+struct usb_setup_packet_t { uint8_t bmRequestType,bRequest; uint16_t wValue,wIndex,wLength; };
+struct usb_transfer_t {
+    void *context=nullptr,*device_handle=nullptr;
+    unsigned status=0,actual_num_bytes=0,num_bytes=0,bEndpointAddress=0,timeout_ms=0;
+    uint8_t data_buffer[64]{};
+    void (*callback)(usb_transfer_t*)=nullptr;
+};
+namespace rtl_usb {
+static uint16_t ctrl_data_bytes(unsigned n){return n>=8?uint16_t(n-8):0;}
+static bool ctrl_request_allowed(uint8_t,uint16_t,uint16_t,unsigned){return true;}
+static bool is_in(uint8_t b){return (b&0x80)!=0;}
+}
+struct esp_rtl_sdr_handle {
+    std::atomic<bool> ctrl_inflight{false};
+    void *client=reinterpret_cast<void*>(1),*ctrl_mutex=reinterpret_cast<void*>(2),*ctrl_sem=reinterpret_cast<void*>(3),*client_task=reinterpret_cast<void*>(4);
+    usb_transfer_t storage{},*ctrl_xfer=&storage;
+    esp_err_t ctrl_status=ESP_OK;
+    bool ctrl_stall=false;
+    uint16_t ctrl_data_len=0;
+    int64_t ctrl_callback_us=0;
+    struct {unsigned control_timeout_ms=100;} cfg;
+    usb_device_handle_t deferred_close[4]{};
+    uint8_t deferred_claim_addr=0,logical_index=1;
+    bool destroying=false; void *dev=nullptr,*probe_q=nullptr;
+};
+static constexpr unsigned kCtrlXferBytes=64;
+static esp_rtl_sdr_handle *active;
+static int ticks,submits,closes,claim_releases,sem_gives;
+static bool ctrl_lock_ok,close_ok,retired_at_give,sem_ready,early_wake,retire_on_delay,never_complete;
+static struct {int claims;} s_usb_session;
+static bool session_lock(){return true;}
+static void session_unlock(){}
+static void rtl_claim_release(int*,uint8_t addr,uint8_t){if(addr)++claim_releases;}
+static void *xTaskGetCurrentTaskHandle(){return reinterpret_cast<void*>(9);}
+static TickType_t xTaskGetTickCount(){return ticks;}
+static int64_t esp_timer_get_time(){return ++ticks*1000;}
+static void vTaskDelay(unsigned ms){ticks+=ms?ms:1;if(retire_on_delay)active->ctrl_inflight=false;}
+static int usb_host_client_handle_events(void*,unsigned){return ESP_OK;}
+static int xSemaphoreTake(void *sem,unsigned wait){
+    if(sem==active->ctrl_mutex)return ctrl_lock_ok?pdTRUE:0;
+    if(sem_ready){sem_ready=false;return pdTRUE;}
+    if(wait&&early_wake){active->ctrl_status=ESP_OK;return pdTRUE;}
+    return 0;
+}
+static void xSemaphoreGive(void *sem){
+    if(sem==active->ctrl_sem){++sem_gives;retired_at_give=!active->ctrl_inflight;sem_ready=true;}
+}
+static int xQueueSend(void*,const uint8_t*,unsigned){return pdTRUE;}
+static int usb_host_device_close(void*,void*){++closes;return close_ok?ESP_OK:ESP_ERR_INVALID_STATE;}
+static int usb_host_transfer_submit_control(void*,usb_transfer_t *x){
+    ++submits;
+    if(!never_complete&&!early_wake){x->status=USB_TRANSFER_STATUS_COMPLETED;x->actual_num_bytes=8;x->callback(x);}
+    return ESP_OK;
+}
+// ACTUAL_CONTROL_CLOSE
+#define CHECK(x) do{if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);return 1;}++checks;}while(0)
+static void init(esp_rtl_sdr_handle &h){
+    active=&h;ticks=submits=closes=claim_releases=sem_gives=0;
+    ctrl_lock_ok=close_ok=true;retired_at_give=sem_ready=early_wake=retire_on_delay=never_complete=false;
+}
+
+int main(){
+    int checks=0;auto dev=reinterpret_cast<void*>(8);
+    esp_rtl_sdr_handle h;init(h);
+    h.ctrl_inflight=true;h.storage.context=&h;ctrl_cb(&h.storage);
+    CHECK(sem_gives==1&&!retired_at_give&&!h.ctrl_inflight);
+    CHECK(ctrl_transfer_locked(&h,dev,0x40,0,0,0,nullptr,0,false,nullptr,0)==ESP_OK);
+    CHECK(submits==1&&!h.ctrl_inflight&&!sem_ready);
+    esp_rtl_sdr_handle late;init(late);early_wake=true;retire_on_delay=true;
+    CHECK(ctrl_transfer_locked(&late,dev,0x40,0,0,0,nullptr,0,false,nullptr,0)==ESP_OK&&!late.ctrl_inflight);
+    esp_rtl_sdr_handle timeout;init(timeout);never_complete=true;
+    CHECK(ctrl_transfer_locked(&timeout,dev,0x40,0,0,0,nullptr,0,false,nullptr,0)==ESP_RTL_SDR_ERR_TIMEOUT);
+    CHECK(timeout.ctrl_inflight&&submits==1);
+    CHECK(ctrl_transfer_locked(&timeout,dev,0x40,0,0,0,nullptr,0,false,nullptr,0)==ESP_RTL_SDR_ERR_TIMEOUT&&submits==1);
+    CHECK(!close_device_safely(&timeout,dev,7)&&has_deferred_close(&timeout)&&closes==0&&claim_releases==0);
+    retry_deferred_closes(&timeout);CHECK(closes==0&&has_deferred_close(&timeout));
+    timeout.storage.context=&timeout;ctrl_cb(&timeout.storage);
+    close_ok=false;retry_deferred_closes(&timeout);
+    CHECK(closes==1&&has_deferred_close(&timeout)&&claim_releases==0&&timeout.deferred_claim_addr==7);
+    close_ok=true;retry_deferred_closes(&timeout);
+    CHECK(closes==2&&!has_deferred_close(&timeout)&&claim_releases==1&&timeout.deferred_claim_addr==0);
+    retry_deferred_closes(&timeout);CHECK(closes==2&&claim_releases==1);
+    esp_rtl_sdr_handle busy;init(busy);ctrl_lock_ok=false;
+    CHECK(!close_device_safely(&busy,dev,0)&&has_deferred_close(&busy)&&closes==0);
+    ctrl_lock_ok=true;retry_deferred_closes(&busy);CHECK(!has_deferred_close(&busy)&&closes==1);
+    esp_rtl_sdr_handle normal;init(normal);
+    CHECK(close_device_safely(&normal,dev,6)&&!has_deferred_close(&normal)&&claim_releases==1);
+    std::printf("actual control/deferred close checks=%d PASS\n",checks);
+    return 0;
+}

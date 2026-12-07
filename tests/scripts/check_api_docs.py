@@ -7,10 +7,10 @@ from pathlib import Path
 
 def public_symbols(header):
     header = re.sub(r"/\*.*?\*/|//[^\n]*", "", header, flags=re.S)
-    functions = set(re.findall(r"\b(esp_rtl_sdr_\w+)\s*\([^;{}]*\)\s*;", header))
-    types = set(re.findall(r"}\s*(esp_rtl_sdr_\w+_t)\s*;", header))
-    types |= set(re.findall(r"\btypedef\s+struct\s+\w+\s*\*\s*(esp_rtl_sdr_\w+_t)\s*;", header))
-    types |= set(re.findall(r"\btypedef\s+[^;{}]*\(\s*\*\s*(esp_rtl_sdr_\w+_t)\s*\)\s*\([^;{}]*\)\s*;", header))
+    functions = set(re.findall(r"\b((?:esp_rtl_sdr|rtl_p1|rtl_ep0)_\w+)\s*\([^;{}]*\)\s*;", header))
+    types = set(re.findall(r"}\s*((?:esp_rtl_sdr|rtl_p1|rtl_ep0)_\w+_t)\s*;", header))
+    types |= set(re.findall(r"\btypedef\s+struct\s+\w+\s*\*\s*((?:esp_rtl_sdr|rtl_p1|rtl_ep0)_\w+_t)\s*;", header))
+    types |= set(re.findall(r"\btypedef\s+[^;{}]*\(\s*\*\s*((?:esp_rtl_sdr|rtl_p1|rtl_ep0)_\w+_t)\s*\)\s*\([^;{}]*\)\s*;", header))
     return functions | types
 
 
@@ -35,8 +35,9 @@ def check(root):
     # An index entry alone does not count as reference coverage.
     reference = re.sub(r"^## 19\. Symbol index\n.*?(?=^## |\Z)", "", reference, flags=re.M | re.S)
     symbols = public_symbols(header)
-    symbols |= public_symbols((root / "include/esp_rtl_sdr_acquisition.h").read_text(encoding="utf-8"))
-    missing = symbols - set(re.findall(r"\besp_rtl_sdr_\w+\b", reference))
+    for name in ("esp_rtl_sdr_acquisition.h", "esp_rtl_sdr_p1.h", "esp_rtl_sdr_ep0_trace.h"):
+        symbols |= public_symbols((root / "include" / name).read_text(encoding="utf-8"))
+    missing = symbols - set(re.findall(r"\b(?:esp_rtl_sdr|rtl_p1|rtl_ep0)_\w+\b", reference))
     errors.extend(f"docs/API_REFERENCE.md: missing public symbol {name}" for name in sorted(missing))
     return errors, version, len(symbols)
 

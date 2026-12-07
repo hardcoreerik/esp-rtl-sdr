@@ -1,0 +1,185 @@
+#include "rtl_control_mailbox.hpp"
+#include "esp_rtl_sdr.h"
+#include "rtl_multi.hpp"
+#include "rtl_probe_attachment.hpp"
+#include "measured_tuner_bandwidth.hpp"
+#include <cstdio>
+#include <atomic>
+#include <cstdint>
+#define RTL_LOGW(...) ((void)0)
+#define RTL_LOGI(...) ((void)0)
+#define RTL_LOGE(...) ((void)0)
+#define pdTRUE 1
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) ((void)0)
+using usb_device_handle_t=void*;
+struct usb_device_desc_t {};
+struct usb_device_info_t {};
+struct usb_config_desc_t { uint16_t wTotalLength=2; };
+enum {USB_HOST_CLIENT_EVENT_NEW_DEV,USB_HOST_CLIENT_EVENT_DEV_GONE};
+struct usb_host_client_event_msg_t {
+    int event=USB_HOST_CLIENT_EVENT_DEV_GONE;
+    struct { uint8_t address; } new_dev{};
+    struct { void *dev_hdl; } dev_gone{};
+};
+struct DeviceCandidate {
+    uint8_t addr=0,parent_addr=0,hub_port=0;
+    esp_rtl_sdr_device_info_t info{};
+    RtlProfileId profile=RtlProfileId::Unknown;
+    bool valid=false;
+};
+struct esp_rtl_sdr_handle {
+    rtl_control::Mailbox<std::mutex> control_mailbox;
+    void *client=reinterpret_cast<void*>(1),*dev=nullptr,*probe_q=nullptr;
+    rtl_probe::Attachment<void*> attachment;
+    int attachment_mux=0;
+    bool device_gone=false, deferred=false;
+    uint8_t probe_release_rescans_left=3;
+    std::atomic<bool> ctrl_inflight{false};
+    std::atomic<uint32_t> frequency_hz{26000000},sample_rate_sps{2400000};
+    uint32_t device_caps=ESP_RTL_SDR_CAP_TUNER_BANDWIDTH;
+    bool direct_route=true;
+    unsigned route_reads=0;
+    uint8_t deferred_addr=0,open_addr=0,usb_parent_addr=0,usb_hub_port=0,logical_index=0;
+    esp_rtl_sdr_device_info_t info{};
+    RtlProfileId profile=RtlProfileId::Unknown;
+};
+static struct { RtlClaimTable claims{}; unsigned claim_conflicts=0,new_dev_events=0,gone_events=0; } s_usb_session;
+static esp_rtl_sdr_handle *owner;
+static void *dongle=reinterpret_cast<void*>(10),*other=reinterpret_cast<void*>(20);
+enum class Inject { None, OpenFailure, GoneInOpen, GoneInIdentify, GoneInTopology, OtherGoneInOpen, GoneInClose, FailClose, UnknownProfile, ActiveGoneInIdentify, ControlOwned };
+static Inject inject;
+static unsigned opens,closes,identifies,interrupts;
+static bool claim_seen;
+static void client_event_cb(const usb_host_client_event_msg_t*,void*);
+static void gone(esp_rtl_sdr_handle *h,void *dev) {
+    usb_host_client_event_msg_t ev;ev.dev_gone.dev_hdl=dev;client_event_cb(&ev,h);
+}
+static bool session_lock(){return true;}
+static void session_unlock(){}
+static bool has_deferred_close(esp_rtl_sdr_handle*h){return h->deferred;}
+static void release_probe_claim(esp_rtl_sdr_handle*h,uint8_t a){rtl_claim_release(&s_usb_session.claims,a,h->logical_index);}
+static bool close_device_safely(esp_rtl_sdr_handle*h,void*,uint8_t addr){
+    ++closes;
+    if(inject==Inject::GoneInClose)gone(h,dongle);
+    if(inject==Inject::FailClose || h->ctrl_inflight){h->deferred=true;h->deferred_addr=addr;return false;}
+    release_probe_claim(h,addr);return true;
+}
+static esp_err_t usb_host_device_open(void*,uint8_t addr,void**out){
+    ++opens;claim_seen=rtl_claim_find(&s_usb_session.claims,addr)>=0;
+    if(inject==Inject::OpenFailure)return ESP_ERR_INVALID_STATE;
+    if(inject==Inject::GoneInOpen)gone(owner,dongle);
+    if(inject==Inject::OtherGoneInOpen)gone(owner,other);
+    *out=dongle;return ESP_OK;
+}
+static esp_err_t usb_host_get_device_descriptor(void*,const usb_device_desc_t**out){static usb_device_desc_t d;*out=&d;return ESP_OK;}
+static esp_err_t usb_host_device_info(void*,usb_device_info_t*){return ESP_OK;}
+static esp_err_t usb_host_get_active_config_descriptor(void*,const usb_config_desc_t**out){static usb_config_desc_t c;*out=&c;return ESP_OK;}
+namespace rtl_usb {static bool config_has_bulk_in(const uint8_t*,size_t,uint8_t){return true;}}
+static RtlProfileId identify_profile(esp_rtl_sdr_handle*h,void*,const usb_device_desc_t*,const usb_device_info_t*,esp_rtl_sdr_device_info_t*out){
+    ++identifies;out->present=true;
+    if(inject==Inject::GoneInIdentify)gone(h,dongle);
+    if(inject==Inject::ActiveGoneInIdentify)gone(h,other);
+    if(inject==Inject::ControlOwned)h->ctrl_inflight=true;
+    return inject==Inject::UnknownProfile?RtlProfileId::Unknown:RtlProfileId::BlogV4L;
+}
+static void fill_topology(usb_device_info_t*,uint8_t*p,uint8_t*port){*p=0;*port=1;if(inject==Inject::GoneInTopology)gone(owner,dongle);}
+static void apply_profile_to_handle(esp_rtl_sdr_handle*h,RtlProfileId p,const esp_rtl_sdr_device_info_t&info){h->profile=p;h->info=info;}
+static void usb_fault_guard_disarm(){}
+static int xQueueSend(void*,const uint8_t*,unsigned){return pdTRUE;}
+static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){++interrupts;}
+#include "esp_rtl_sdr_acquisition.h"
+static constexpr unsigned kQueryLockTicks=1;
+static bool handle_ok(const esp_rtl_sdr_handle *h){return h!=nullptr;}
+struct HandleLock {
+    HandleLock(esp_rtl_sdr_handle*,unsigned){}
+    bool ok() const{return true;}
+};
+static bool rate_uses_measured_bandwidth(uint32_t rate){return rate==2400000;}
+static bool hf_direct_route(esp_rtl_sdr_handle*h,uint32_t){
+    ++h->route_reads;
+    // Model the retune worker changing the route after the first sample.
+    const bool snapshot=h->direct_route; h->direct_route=false;
+    return snapshot;
+}
+// ACTUAL_PROBE
+#define CHECK(x) do{if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);return 1;}++checks;}while(0)
+static void init(esp_rtl_sdr_handle&h,Inject i){owner=&h;inject=i;opens=closes=identifies=interrupts=0;claim_seen=false;rtl_claim_clear(&s_usb_session.claims);}
+int main(){
+    int checks=0; DeviceCandidate c{};
+    esp_rtl_sdr_handle normal;init(normal,Inject::None);
+    CHECK(probe_candidate(&normal,1,&c,false)&&c.valid&&opens==1&&closes==1&&claim_seen&&!normal.dev&&!normal.attachment.temporary&&!rtl_claim_count(&s_usb_session.claims));
+    CHECK(probe_candidate(&normal,1,&c,true)&&normal.dev==dongle&&normal.attachment.active==dongle&&rtl_claim_count(&s_usb_session.claims)==1);
+    const auto generation=normal.control_mailbox.open();
+    CHECK(generation && normal.control_mailbox.publish(generation,rtl_control::Kind::Frequency,100));
+    gone(&normal,other);CHECK(!normal.device_gone&&!interrupts&&normal.control_mailbox.epoch()==generation);
+    gone(&normal,dongle);CHECK(normal.device_gone&&interrupts==1&&!normal.control_mailbox.epoch()&&!normal.control_mailbox.pending());
+    CHECK(!normal.control_mailbox.publish(generation,rtl_control::Kind::Frequency,200));
+    CHECK(!probe_candidate(&normal,1,&c,true)&&opens==2);
+    esp_rtl_sdr_handle early;init(early,Inject::GoneInOpen);
+    CHECK(!probe_candidate(&early,1,&c,true)&&!early.dev&&!early.device_gone&&closes==1&&!identifies&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle mid;init(mid,Inject::GoneInIdentify);
+    CHECK(!probe_candidate(&mid,1,&c,true)&&!mid.dev&&identifies==1&&closes==1&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle late;init(late,Inject::GoneInTopology);
+    CHECK(!probe_candidate(&late,1,&c,true)&&!late.dev&&closes==1&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle uncertain;init(uncertain,Inject::OtherGoneInOpen);
+    CHECK(!probe_candidate(&uncertain,1,&c,true)&&!uncertain.dev&&closes==1);
+    esp_rtl_sdr_handle closing;init(closing,Inject::GoneInClose);
+    CHECK(!probe_candidate(&closing,1,&c,false)&&!c.valid&&!closing.dev&&closes==1&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle failed;init(failed,Inject::OpenFailure);
+    CHECK(!probe_candidate(&failed,1,&c,true)&&!failed.attachment.opening&&!rtl_claim_count(&s_usb_session.claims)&&!closes);
+    esp_rtl_sdr_handle deferred;init(deferred,Inject::FailClose);
+    CHECK(!probe_candidate(&deferred,1,&c,false)&&deferred.deferred&&deferred.deferred_addr==1&&rtl_claim_count(&s_usb_session.claims)==1);
+    CHECK(!probe_candidate(&deferred,2,&c,false)&&opens==1);
+    esp_rtl_sdr_handle competitor;competitor.logical_index=1;owner=&competitor;inject=Inject::None;
+    CHECK(!probe_candidate(&competitor,1,&c,true)&&opens==1);
+    CHECK(!take_released_probe_rescan(&competitor)); // failed deferred close has not released
+    release_probe_claim(&deferred,1);
+    CHECK(take_released_probe_rescan(&competitor) && !take_released_probe_rescan(&competitor));
+    CHECK(probe_candidate(&competitor,1,&c,true)&&opens==2);
+    esp_rtl_sdr_handle missed;missed.logical_index=2;
+    CHECK(candidate_claimed_by_other(&missed,1) && !take_released_probe_rescan(&missed));
+    release_probe_claim(&competitor,1);
+    CHECK(!take_released_probe_rescan(&missed)); // active ownership is not temporary contention
+    CHECK(rtl_probe_claim_try(&s_usb_session.claims,1,competitor.logical_index));
+    CHECK(candidate_claimed_by_other(&missed,1)&&!take_released_probe_rescan(&missed));
+    rtl_probe_claim_promote(&s_usb_session.claims,1,competitor.logical_index);
+    release_probe_claim(&competitor,1);
+    CHECK(!take_released_probe_rescan(&missed)); // successful attachment promotion cancels waiters
+    CHECK(rtl_probe_claim_try(&s_usb_session.claims,1,competitor.logical_index));
+    CHECK(candidate_claimed_by_other(&missed,1));
+    release_probe_claim(&competitor,1);
+    CHECK(take_released_probe_rescan(&missed));
+    // Re-claim before this rescan gets to the address. It may register again
+    // while it has budget, but once exhausted the active event pump can idle.
+    CHECK(rtl_probe_claim_try(&s_usb_session.claims,1,competitor.logical_index));
+    missed.probe_release_rescans_left=1;
+    CHECK(candidate_claimed_by_other(&missed,1));
+    release_probe_claim(&competitor,1);
+    CHECK(take_released_probe_rescan(&missed));
+    CHECK(rtl_probe_claim_try(&s_usb_session.claims,1,competitor.logical_index));
+    missed.probe_release_rescans_left=0;
+    CHECK(candidate_claimed_by_other(&missed,1));
+    release_probe_claim(&competitor,1);
+    CHECK(!take_released_probe_rescan(&missed));
+    missed.probe_release_rescans_left=3;
+    CHECK(rtl_probe_claim_try(&s_usb_session.claims,1,competitor.logical_index));
+    CHECK(candidate_claimed_by_other(&missed,1));
+    rtl_claim_release_owner(&s_usb_session.claims,missed.logical_index);
+    release_probe_claim(&competitor,1);
+    CHECK(!take_released_probe_rescan(&missed)); // no wake leaks into a recycled logical slot
+    esp_rtl_sdr_handle unknown;init(unknown,Inject::UnknownProfile);
+    CHECK(!probe_candidate(&unknown,1,&c,true)&&closes==1&&!rtl_claim_count(&s_usb_session.claims));
+    esp_rtl_sdr_handle owned;init(owned,Inject::ControlOwned);
+    CHECK(!probe_candidate(&owned,1,&c,true)&&!owned.dev&&owned.deferred&&rtl_claim_count(&s_usb_session.claims)==1);
+    esp_rtl_sdr_handle active;init(active,Inject::ActiveGoneInIdentify);
+    active.dev=other;active.attachment.active=other;active.open_addr=2;CHECK(rtl_claim_try(&s_usb_session.claims,2,active.logical_index));
+    CHECK(!probe_candidate(&active,1,&c,false)&&active.device_gone&&active.dev==other&&interrupts==1&&rtl_claim_count(&s_usb_session.claims)==1);
+    esp_rtl_sdr_handle bandwidth;bandwidth.profile=RtlProfileId::BlogV4L;
+    uint32_t out[8]{}; size_t count=0; out[7]=0xfeedu;
+    CHECK(esp_rtl_sdr_get_tuner_bandwidths(&bandwidth,out,8,&count)==ESP_OK);
+    CHECK(bandwidth.route_reads==1&&count==7&&out[2]==300000&&out[6]==2400000&&out[7]==0xfeedu);
+    CHECK(esp_rtl_sdr_get_tuner_bandwidths(&bandwidth,nullptr,0,&count)==ESP_OK&&count==4);
+    CHECK(esp_rtl_sdr_get_tuner_bandwidths(&bandwidth,out,2,&count)==ESP_OK&&count==2&&out[1]==200000);
+    std::printf("actual probe, contention retry and bandwidth checks=%d PASS\n",checks);
+}

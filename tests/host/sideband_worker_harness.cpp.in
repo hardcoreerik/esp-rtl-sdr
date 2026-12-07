@@ -1,0 +1,210 @@
+#include "rtl_control_mailbox.hpp"
+#include "rtl_metrics_guard.hpp"
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); std::abort(); } } while (0)
+using esp_err_t=int;
+constexpr int ESP_OK=0, ESP_RTL_SDR_ERR_NOT_STREAMING=1, ESP_RTL_SDR_ERR_USB=2, ESP_RTL_SDR_ERR_TIMEOUT=3, ESP_RTL_SDR_ERR_FAULT=4, ESP_RTL_SDR_ERR_UNSUPPORTED=5, ESP_RTL_SDR_ERR_BUSY=6;
+constexpr int ESP_RTL_SDR_STATE_FAULT=1, ESP_RTL_SDR_ACQ_CONTROL_FAILED=2, ESP_RTL_SDR_ACQ_RETUNE=3, ESP_RTL_SDR_ACQ_CONTROL=4;
+constexpr int ESP_RTL_SDR_EVT_RATE_CHANGED=4, ESP_RTL_SDR_EVT_RETUNED=5, ESP_RTL_SDR_EVT_STOPPED=6;
+constexpr int ESP_RTL_SDR_STATE_STREAMING=0, ESP_RTL_SDR_STATE_STOPPING=2, ESP_RTL_SDR_STATE_IDLE=3;
+constexpr uint32_t ESP_RTL_SDR_DEFAULT_STOP_TIMEOUT_MS=2000, ESP_RTL_SDR_MAX_TIMEOUT_MS=5000, ESP_RTL_SDR_CAP_BIAS_TEE=1;
+constexpr int pdTRUE=1;
+enum esp_rtl_sdr_gain_mode_t { ESP_RTL_SDR_GAIN_MODE_MANUAL, ESP_RTL_SDR_GAIN_MODE_AUTO };
+using esp_rtl_sdr_event_cb_t=void(*)(int,const void*,void*);
+using namespace rtl_control;
+constexpr auto F=Kind::Frequency,R=Kind::Rate,G=Kind::Gain,M=Kind::GainMode,B=Kind::Bias,A=Kind::RtlAgc,W=Kind::Bandwidth;
+struct esp_rtl_sdr_retune_timing_t { int64_t apply_started_us{},transfers_drained_us{},tuner_done_us{},frontend_done_us{},fifo_done_us{},resume_requested_us{}; bool combined_bandwidth{}; };
+struct MeasuredTunerBandwidthPlan {};
+enum class RtlProfileId { Other,E4000 };
+struct esp_rtl_sdr_handle {
+    Mailbox<std::mutex> control_mailbox;
+    std::atomic<bool> streaming{true},device_gone{false},ep0_sideband_busy{false},ep_stall_recover{false},retune_busy{false};
+    std::atomic<bool> start_inflight{false},stop_inflight{false},control_configuration_certain{true};
+    bool rate_configuration_certain=true;
+    int state=0,last_error=0;
+    bool pause_resubmit=false,bias_kept_across_stop=false,iface_claimed=true,destroying=false;
+    std::atomic<bool> ctrl_inflight{false};
+    uint32_t live_urbs=3,stream_start_ms=100,device_caps=ESP_RTL_SDR_CAP_BIAS_TEE;
+    void *bulk_done_sem=nullptr,*dev=this,*client=this;
+    std::atomic<uint32_t> frequency_hz{100},sample_rate_sps{2400000};
+    uint32_t preferred_frequency_hz=100,preferred_sample_rate_sps=2400000,requested_sample_rate_sps=2400000,e4000_rate_sps=0,bandwidth_requested_hz=0;
+    bool frontend_applied_valid=true,bandwidth_applied_valid=false,bias_tee_want=false,rtl_agc_want=false,tuner_auto_applied=false;
+    std::atomic<int32_t> freq_correction_ppm{0};
+    std::atomic<uint32_t> hf_direct_min_hz{0},hf_direct_requested_min_hz{0};
+    int gain_tenth_db=0;
+    esp_rtl_sdr_gain_mode_t gain_mode=ESP_RTL_SDR_GAIN_MODE_MANUAL;
+    RtlProfileId profile=RtlProfileId::Other;
+    struct Acq { bool configuration_certain=true; } *acquisition=nullptr;
+    std::mutex metrics_mux;
+    struct { uint32_t frequency_hz{},sample_rate_sps{}; } metrics;
+    struct { uint32_t retune_drain_grace_ms=800; int delivery_mode=0; esp_rtl_sdr_event_cb_t event_cb=nullptr; void* event_ctx=nullptr; } cfg;
+};
+static int drains,tunes,rates,resumes,gains,autos,biases,agcs,widths,failed_epochs,offs;
+static bool drain_ok=true,fail_bias=false,fail_off=false,fail_width=false;
+static uint32_t last_width;
+static void (*drain_hook)(esp_rtl_sdr_handle*)=nullptr;
+static void (*bias_hook)(esp_rtl_sdr_handle*)=nullptr;
+static void (*width_hook)(esp_rtl_sdr_handle*)=nullptr;
+static void (*tune_hook)(esp_rtl_sdr_handle*)=nullptr;
+static void publish(esp_rtl_sdr_handle*h,Kind k,int64_t value,uint32_t cancel=0){CHECK(h->control_mailbox.publish(h->control_mailbox.epoch(),k,value,cancel));}
+static int64_t esp_timer_get_time(){static int64_t t=0;return ++t;}
+static bool bulk_pause_and_drain(esp_rtl_sdr_handle*h,uint32_t=800){++drains;if(drain_hook)drain_hook(h);return drain_ok;}
+static void acquisition_interrupt(esp_rtl_sdr_handle*,int){}
+static void set_error_unlocked(esp_rtl_sdr_handle*h,int e){h->last_error=e;}
+static int run_sample_rate(esp_rtl_sdr_handle*,uint32_t){++rates;return ESP_OK;}
+static bool rtl_profile_uses_v3_direct_sampling(RtlProfileId,uint32_t f){return f<50;}
+static int run_profile_demod_if_restore(esp_rtl_sdr_handle*){return ESP_OK;}
+static bool rate_uses_measured_bandwidth(uint32_t r){return r==2400000||r==2560000;}
+static int measured_tuner_bandwidth_count(RtlProfileId,uint32_t f,bool){return f>=50?3:0;}
+static bool hf_direct_route(esp_rtl_sdr_handle*,uint32_t){return false;}
+static int rtl_profile_demod_if_restore_hz(RtlProfileId){return 0;}
+static bool measured_tuner_bandwidth_plan(RtlProfileId,uint32_t f,uint32_t w,MeasuredTunerBandwidthPlan*,bool){return f>=50&&(w==0||w==100000||w==200000);}
+static int apply_bandwidth_transaction(esp_rtl_sdr_handle*h,uint32_t f,uint32_t w){++widths;last_width=w;if(width_hook)width_hook(h);MeasuredTunerBandwidthPlan plan;if(fail_width)return ESP_RTL_SDR_ERR_USB;if(!measured_tuner_bandwidth_plan(h->profile,f,w,&plan,false))return ESP_RTL_SDR_ERR_UNSUPPORTED;h->bandwidth_applied_valid=true;return ESP_OK;}
+static int run_profile_tune(esp_rtl_sdr_handle*h,uint32_t,uint32_t){++tunes;if(tune_hook)tune_hook(h);return ESP_OK;}
+static int run_band_frontend(esp_rtl_sdr_handle*,uint32_t){return ESP_OK;}
+static int run_acquisition_fifo_reset(esp_rtl_sdr_handle*){return ESP_OK;}
+static bool esp_rtl_sdr_delivery_mode_uses_read(int){return false;}
+static void pull_ring_reset(esp_rtl_sdr_handle*){}
+static uint32_t rtl_profile_tuner_frequency_hz(RtlProfileId,uint32_t v,bool){return v;}
+static const char* esp_rtl_sdr_err_to_name(int){return "mock";}
+static const char* TAG="mock";
+template<class... Args> static void ignore(Args&&...){}
+#define ESP_LOGI(...) ignore(__VA_ARGS__)
+#define ESP_LOGW(...) ignore(__VA_ARGS__)
+#define RTL_LOGD(...) ignore(__VA_ARGS__)
+static bool acquisition_epoch(esp_rtl_sdr_handle*h,int,bool ok,esp_rtl_sdr_retune_timing_t* = nullptr){if(!ok)++failed_epochs;h->control_configuration_certain=ok;return true;}
+static int bulk_resume(esp_rtl_sdr_handle*){++resumes;return ESP_OK;}
+static void emit_after_unlock(esp_rtl_sdr_handle*,int e,const void*p,esp_rtl_sdr_event_cb_t cb,void*ctx){cb(e,p,ctx);}
+static int apply_bias_records(esp_rtl_sdr_handle*h,bool){++biases;if(bias_hook)bias_hook(h);return fail_bias?ESP_RTL_SDR_ERR_USB:ESP_OK;}
+static void rtl_profile_clear_bias_request(bool &b){b=false;}
+static int run_bias_gpio_records(esp_rtl_sdr_handle*,bool){++offs;return fail_off?ESP_RTL_SDR_ERR_USB:ESP_OK;}
+static int apply_tuner_agc_auto_records(esp_rtl_sdr_handle*){++autos;return ESP_OK;}
+static int apply_gain_records(esp_rtl_sdr_handle*,int g,int*out){++gains;*out=g;return ESP_OK;}
+static int apply_rtl_agc_records(esp_rtl_sdr_handle*,bool){++agcs;return ESP_OK;}
+static bool cleanup_kept_bias=false;
+static int cleanups=0;
+static void vTaskDelay(int){}
+static bool drain_live_urbs(esp_rtl_sdr_handle*,uint32_t,uint32_t){return true;}
+static int xSemaphoreTake(void*,int){return 0;}
+static void run_cleanup_best_effort(esp_rtl_sdr_handle*,bool keep){++cleanups;cleanup_kept_bias=keep;}
+static int usb_host_interface_release(void*,void*,int){return ESP_OK;}
+static const char* esp_err_to_name(int e){return esp_rtl_sdr_err_to_name(e);}
+static void free_bulk_pool(esp_rtl_sdr_handle*){}
+#define RTL_LOGW(...) ignore(__VA_ARGS__)
+#define RTL_LOGE(...) ignore(__VA_ARGS__)
+// ACTUAL_CONTROL_WORKERS
+int main(){
+    esp_rtl_sdr_handle h; const auto epoch=h.control_mailbox.open(); CHECK(epoch);
+    // Timeout after AUTO was superseded by manual: no resurrection of AUTO.
+    publish(&h,M,ESP_RTL_SDR_GAIN_MODE_AUTO,bit(G)); drain_ok=false;
+    drain_hook=[](esp_rtl_sdr_handle*x){publish(x,G,200,bit(M));};
+    CHECK(apply_pending_sideband_ep0(&h)==ESP_RTL_SDR_ERR_TIMEOUT);
+    CHECK(h.control_mailbox.pending()==bit(G) && !autos && !gains && !h.ep0_sideband_busy);
+    CHECK(h.control_mailbox.latest(M).revision && h.control_mailbox.latest(G).value==200);
+    drain_hook=nullptr;drain_ok=true;
+    CHECK(apply_pending_sideband_ep0(&h)==ESP_OK && h.gain_tenth_db==200 && gains==1);
+    // New AUTO during captured manual drain survives older batch completion.
+    publish(&h,G,250,bit(M));drain_hook=[](esp_rtl_sdr_handle*x){publish(x,M,ESP_RTL_SDR_GAIN_MODE_AUTO,bit(G));};
+    CHECK(apply_pending_sideband_ep0(&h)==ESP_OK && h.control_mailbox.pending()==bit(M));
+    drain_hook=nullptr;CHECK(apply_pending_sideband_ep0(&h)==ESP_OK && h.tuner_auto_applied && autos==1);
+    // Independent bias and AGC writes. Failed old bias must preserve both successors.
+    publish(&h,B,1);publish(&h,A,1);fail_bias=true;
+    bias_hook=[](esp_rtl_sdr_handle*x){publish(x,B,0);publish(x,A,0);};
+    CHECK(apply_pending_sideband_ep0(&h)==ESP_RTL_SDR_ERR_USB && offs==1 && failed_epochs==1);
+    CHECK(h.control_mailbox.pending()==(bit(B)|bit(A)) && !h.bias_tee_want && h.rtl_agc_want);
+    fail_bias=false;bias_hook=nullptr;
+    CHECK(apply_pending_sideband_ep0(&h)==ESP_OK && !h.bias_tee_want && !h.rtl_agc_want);
+    // Retune priority blocks sideband snapshot even when width is already queued.
+    publish(&h,W,100000);publish(&h,F,200); const auto d=drains;
+    CHECK(apply_pending_sideband_ep0(&h)==ESP_OK && drains==d);
+    width_hook=[](esp_rtl_sdr_handle*x){publish(x,W,200000);publish(x,A,1);};
+    CHECK(apply_pending_retune(&h,epoch)==ESP_OK && h.frequency_hz==200 && last_width==100000);
+    CHECK(h.control_mailbox.pending()==(bit(W)|bit(A)));
+    width_hook=nullptr;CHECK(apply_pending_sideband_ep0(&h)==ESP_OK && last_width==200000 && h.rtl_agc_want);
+    // Width following a compatible rate revision is applied; older width is reset.
+    publish(&h,R,control_rate_value(2560100,2560000));publish(&h,W,100000);
+    CHECK(apply_pending_retune(&h,epoch)==ESP_OK && last_width==100000 && h.sample_rate_sps==2560000 && h.requested_sample_rate_sps==2560100);
+    publish(&h,W,200000);publish(&h,R,2400000);
+    CHECK(apply_pending_retune(&h,epoch)==ESP_OK && last_width==0 && !h.control_mailbox.pending());
+    // Older bundled width failure preserves newer width.
+    publish(&h,F,300);publish(&h,W,100000);fail_width=true;
+    width_hook=[](esp_rtl_sdr_handle*x){publish(x,W,200000);};
+    CHECK(apply_pending_retune(&h,epoch)==ESP_RTL_SDR_ERR_USB && h.control_mailbox.pending()==bit(W));
+    fail_width=false;width_hook=nullptr;
+    CHECK(apply_pending_sideband_ep0(&h)==ESP_OK && last_width==200000);
+    // Enter direct-Q: retire captured gain only; successor aimed at next RF survives.
+    publish(&h,G,100,bit(M));publish(&h,F,10);
+    tune_hook=[](esp_rtl_sdr_handle*x){publish(x,F,400);publish(x,G,300,bit(M));};
+    CHECK(apply_pending_retune(&h,epoch)==ESP_OK && h.frequency_hz==10 && h.control_mailbox.pending()==(bit(F)|bit(G)));
+    tune_hook=nullptr;CHECK(apply_pending_retune(&h,epoch)==ESP_OK && h.frequency_hz==400 && !h.control_mailbox.pending() && h.gain_tenth_db==300);
+    // Continuous scanner requests must not starve already-captured sideband work.
+    esp_rtl_sdr_handle scanner;const auto scan_epoch=scanner.control_mailbox.open();CHECK(scan_epoch);
+    publish(&scanner,F,10);publish(&scanner,G,350,bit(M));publish(&scanner,A,1);
+    tune_hook=[](esp_rtl_sdr_handle*x){publish(x,F,100);};
+    // First direct-Q hop rejects incompatible captured gain; independent AGC must still apply.
+    CHECK(apply_pending_retune(&scanner,scan_epoch)==ESP_OK && scanner.rtl_agc_want);
+    CHECK(scanner.control_mailbox.pending()==bit(F));
+    publish(&scanner,G,300,bit(M));
+    width_hook=[](esp_rtl_sdr_handle*x){publish(x,F,100);};
+    CHECK(apply_pending_retune(&scanner,scan_epoch)==ESP_OK && scanner.gain_tenth_db==300);
+    CHECK(scanner.control_mailbox.pending()==bit(F));
+    tune_hook=nullptr;width_hook=nullptr;
+    // Detach during drain: do not issue sideband EP0; close destroys requested shadow.
+    publish(&h,B,1); const auto bc=biases;drain_hook=[](esp_rtl_sdr_handle*x){x->device_gone=true;};
+    CHECK(apply_pending_sideband_ep0(&h)==ESP_RTL_SDR_ERR_NOT_STREAMING && biases==bc);
+    h.control_mailbox.close();CHECK(!h.control_mailbox.latest(B).revision && !h.control_mailbox.pending());
+    // Detach during a failed bias EP0: no further GPIO or AGC operation.
+    esp_rtl_sdr_handle gone;CHECK(gone.control_mailbox.open());
+    drain_hook=nullptr;publish(&gone,B,1);publish(&gone,A,1);fail_bias=true;
+    bias_hook=[](esp_rtl_sdr_handle*x){x->device_gone=true;x->control_mailbox.close();};
+    const auto old_offs=offs,old_agcs=agcs;
+    CHECK(apply_pending_sideband_ep0(&gone)==ESP_RTL_SDR_ERR_USB && offs==old_offs && agcs==old_agcs);
+    fail_bias=false;bias_hook=nullptr;
+    // Actual stop worker: pending OFF wins over retained applied ON.
+    esp_rtl_sdr_handle off;CHECK(off.control_mailbox.open());off.bias_tee_want=true;publish(&off,B,0);
+    const auto offs_before=offs;
+    CHECK(stop_stream_internal(&off,1000,true)==ESP_OK && !off.bias_tee_want && !off.bias_kept_across_stop && offs==offs_before+1);
+    CHECK(!off.control_mailbox.pending() && !off.control_mailbox.epoch());
+    // Pending ON must not energize a previously OFF accessory on the next start.
+    esp_rtl_sdr_handle on;CHECK(on.control_mailbox.open());publish(&on,B,1);
+    CHECK(stop_stream_internal(&on,1000,true)==ESP_OK && !on.bias_kept_across_stop && !cleanup_kept_bias);
+    // Applied ON without an OFF request retains the existing public stop policy.
+    esp_rtl_sdr_handle retained;CHECK(retained.control_mailbox.open());retained.bias_tee_want=true;
+    CHECK(stop_stream_internal(&retained,1000,true)==ESP_OK && retained.bias_kept_across_stop && cleanup_kept_bias && cleanups==3);
+    // Failed OFF + failed fallback: public stop and teardown must keep the claim until OFF succeeds.
+    for (bool public_stop : {false,true}) {
+        esp_rtl_sdr_handle uncertain;
+        CHECK(uncertain.control_mailbox.open());
+        uncertain.bias_tee_want=true;
+        publish(&uncertain,B,0);
+        fail_bias=fail_off=true;
+        const int before=offs;
+        CHECK(apply_pending_sideband_ep0(&uncertain)==ESP_RTL_SDR_ERR_USB && offs==before+1);
+        CHECK(!uncertain.bias_tee_want && uncertain.bias_kept_across_stop);
+        CHECK(stop_stream_internal(&uncertain,1000,public_stop)==ESP_RTL_SDR_ERR_USB && offs==before+2);
+        CHECK(uncertain.iface_claimed && uncertain.bias_kept_across_stop);
+        fail_bias=fail_off=false;
+        CHECK(stop_stream_internal(&uncertain,1000,public_stop)==ESP_OK && offs==before+3);
+        CHECK(!uncertain.iface_claimed && !uncertain.bias_kept_across_stop);
+    }
+    // Sideband deferred across endpoint recovery (pre-drain and mid-drain) and detach during failed drain.
+    esp_rtl_sdr_handle rec;CHECK(rec.control_mailbox.open());
+    publish(&rec,A,1);rec.ep_stall_recover=true;
+    const auto rec_rev=rec.control_mailbox.latest(A).revision;
+    CHECK(apply_pending_sideband_ep0(&rec)==ESP_OK && !rec.ep0_sideband_busy && !rec.rtl_agc_want);
+    CHECK(rec.control_mailbox.latest(A).revision==rec_rev);
+    rec.ep_stall_recover=false;drain_ok=false;
+    drain_hook=[](esp_rtl_sdr_handle*x){x->ep_stall_recover=true;};
+    CHECK(apply_pending_sideband_ep0(&rec)==ESP_OK && !rec.ep0_sideband_busy && !rec.rtl_agc_want);
+    CHECK(rec.control_mailbox.latest(A).revision==rec_rev);
+    drain_hook=nullptr;drain_ok=true;rec.ep_stall_recover=false;
+    CHECK(apply_pending_sideband_ep0(&rec)==ESP_OK && rec.rtl_agc_want && !rec.control_mailbox.pending());
+    publish(&rec,A,0);drain_ok=false;
+    drain_hook=[](esp_rtl_sdr_handle*x){x->device_gone=true;};
+    CHECK(apply_pending_sideband_ep0(&rec)==ESP_RTL_SDR_ERR_NOT_STREAMING && !rec.ep0_sideband_busy && rec.rtl_agc_want);
+    drain_hook=nullptr;drain_ok=true;
+    std::printf("sideband and stop actual workers PASS drains=%d tunes=%d rates=%d resumes=%d gains=%d autos=%d biases=%d agcs=%d widths=%d failed_epochs=%d\n",drains,tunes,rates,resumes,gains,autos,biases,agcs,widths,failed_epochs);
+}

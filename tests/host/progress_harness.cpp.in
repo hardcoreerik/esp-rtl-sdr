@@ -1,0 +1,70 @@
+#include "rtl_progress.hpp"
+#include <cstdio>
+#include <atomic>
+struct esp_rtl_sdr_handle {
+    rtl_progress::Tracker progress;
+    bool destroying=false,device_gone=false,start_inflight=false,stop_inflight=false,streaming=true,pause_resubmit=false,ctrl_inflight=false,ep_stall_recover=false;
+    std::atomic<bool> ep0_sideband_busy{false};
+    std::atomic<uint32_t> live_urbs{4};
+    esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
+    uint32_t bulk_len=16384,bulk_num=4,sample_rate_sps=240000;
+    esp_rtl_sdr_config_t cfg{};
+    esp_err_t last_error=ESP_OK;
+};
+static uint32_t clock_ms;
+static unsigned faults;
+static bool lock_ok=true;
+static uint32_t now_ms(){return clock_ms;}
+struct HandleLock {HandleLock(esp_rtl_sdr_handle*,unsigned){} bool ok(){return lock_ok;}};
+static void bulk_stream_fault(esp_rtl_sdr_handle*h,esp_err_t err,const char*,esp_rtl_sdr_transport_fault_t why){h->progress.note_fault(why,err);
+    ++faults;h->streaming=false;h->pause_resubmit=true;h->state=ESP_RTL_SDR_STATE_FAULT;h->last_error=err;
+}
+static void cb(esp_rtl_sdr_event_t,const void*,void*){}
+// ACTUAL_WATCHDOG
+#define CHECK(x) do{if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);return 1;}++checks;}while(0)
+static void init(esp_rtl_sdr_handle&h,uint32_t now=100){
+    clock_ms=now;faults=0;lock_ok=true;
+    h.destroying=h.device_gone=h.start_inflight=h.pause_resubmit=h.ctrl_inflight=h.ep_stall_recover=false;
+    h.ep0_sideband_busy=false;h.streaming=true;h.live_urbs=4;h.state=ESP_RTL_SDR_STATE_STREAMING;
+    h.bulk_len=16384;h.bulk_num=4;h.sample_rate_sps=240000;h.last_error=ESP_OK;
+    h.cfg.delivery_mode=ESP_RTL_SDR_DELIVERY_READ;h.cfg.event_cb=nullptr;h.progress.reset(now);
+}
+int main(){
+    int checks=0;esp_rtl_sdr_handle h;
+    CHECK(rtl_progress::budget(16384,4,240000)==2000);
+    CHECK(rtl_progress::budget(262144,8,240000)==17977);
+    CHECK(rtl_progress::budget(0,4,240000)==0);
+    init(h);watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_WAITING);
+    clock_ms=2099;watchdog_poll(&h);CHECK(!faults);
+    clock_ms=2100;watchdog_poll(&h);
+    CHECK(faults==1&&h.progress.fault==ESP_RTL_SDR_PROGRESS_FAULT_NO_COMPLETION&&h.state==ESP_RTL_SDR_STATE_FAULT&&h.live_urbs==4&&!h.ep0_sideband_busy);
+    watchdog_poll(&h);CHECK(faults==1);
+    init(h);clock_ms=2100;h.progress.completion.mark(clock_ms);
+    watchdog_poll(&h);CHECK(faults==1&&h.progress.fault==ESP_RTL_SDR_PROGRESS_FAULT_NO_IQ);
+    init(h);h.live_urbs=0;watchdog_poll(&h);CHECK(faults==1&&h.progress.fault==ESP_RTL_SDR_PROGRESS_FAULT_NO_URBS);
+    init(h);clock_ms=5000;h.progress.completion.mark(clock_ms);h.progress.iq.mark(clock_ms);
+    watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_BACKPRESSURE);
+    h.progress.pull.mark(clock_ms);watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_HEALTHY);
+    h.cfg.delivery_mode=ESP_RTL_SDR_DELIVERY_CALLBACK;
+    watchdog_poll(&h);CHECK(h.progress.status==ESP_RTL_SDR_PROGRESS_NO_CONSUMER);
+    h.cfg.event_cb=cb;watchdog_poll(&h);CHECK(h.progress.status==ESP_RTL_SDR_PROGRESS_BACKPRESSURE);
+    h.progress.callback.mark(clock_ms);watchdog_poll(&h);CHECK(h.progress.status==ESP_RTL_SDR_PROGRESS_HEALTHY);
+    init(h);clock_ms=10000;h.ep0_sideband_busy=true;watchdog_poll(&h);
+    CHECK(!faults&&h.ep0_sideband_busy&&h.progress.status==ESP_RTL_SDR_PROGRESS_TRANSITION);
+    h.ep0_sideband_busy=false;clock_ms+=1999;watchdog_poll(&h);CHECK(!faults);
+    clock_ms++;watchdog_poll(&h);CHECK(faults==1);
+    init(h);clock_ms=10000;h.pause_resubmit=true;watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_TRANSITION);
+    h.pause_resubmit=false;h.ctrl_inflight=true;watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_TRANSITION);
+    h.ctrl_inflight=false;h.ep_stall_recover=true;watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_RECOVERING);
+    h.ep_stall_recover=false;h.device_gone=true;watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_DETACHED);
+    h.device_gone=false;h.start_inflight=true;watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_TRANSITION);
+    h.start_inflight=false;h.state=ESP_RTL_SDR_STATE_STOPPING;watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_TRANSITION);
+    init(h);clock_ms=10000;lock_ok=false;watchdog_poll(&h);CHECK(!faults&&!h.ep0_sideband_busy);
+    init(h);h.bulk_len=262144;h.bulk_num=8;clock_ms=17000;watchdog_poll(&h);CHECK(!faults);
+    clock_ms=18077;watchdog_poll(&h);CHECK(faults==1);
+    init(h,0xfffffff0u);clock_ms=0x10u;watchdog_poll(&h);CHECK(!faults);
+    h.progress.completion.mark(clock_ms);h.progress.iq.mark(clock_ms);h.progress.pull.mark(clock_ms);
+    clock_ms=0x20u;watchdog_poll(&h);CHECK(!faults&&h.progress.status==ESP_RTL_SDR_PROGRESS_HEALTHY);
+    h.progress.arm(0x20u);clock_ms=0x20u+1999;watchdog_poll(&h);CHECK(!faults);
+    std::printf("actual watchdog checks=%d PASS\n",checks);return 0;
+}

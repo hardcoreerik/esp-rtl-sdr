@@ -1,0 +1,422 @@
+{
+  "driver": "77601129b8c28b397b074aa57605091598e13397",
+  "runs": [
+    {
+      "run": "r776-16k4",
+      "target": 10000,
+      "completion": "14:21:20 PASS retunes=10000 seconds=4300 patterns={}",
+      "source_sha256": {
+        "r776-16k4.out": "bbfe110534834c5b365013595416b00910ea58fcc8270a2744611bc4f6f444ab",
+        "r776-16k4-checkpoints.jsonl": "64e4b34a68d15df9eb1142710d874985965d5cd5eef9c44f76f1b189d2ff6b17",
+        "r776-16k4-serial.log": "168462fdd759aa42091249085ef1fde8890dfdde063be876930263b2e611d5b2"
+      },
+      "checkpoint": {
+        "name": "r776-16k4",
+        "settings": "metadata=1 grace=2 guard=10000 bytes=16384 count=4 interval=280",
+        "label": "at-10000",
+        "retunes": 10000,
+        "seconds": 4271.4,
+        "ms_per_retune": 427.1,
+        "patterns": {},
+        "status": {
+          "tune": "10002/0",
+          "blocks": "63310",
+          "gaps": "0",
+          "loss": "0",
+          "settle_skipped": "11326",
+          "ring_drops": "0",
+          "ring_max": "1639",
+          "worker_busy_pm": "311",
+          "blk_us_avg": "5038",
+          "blk_us_max": "7845",
+          "wrong_rate": "0"
+        },
+        "ui": {
+          "visited": "10001",
+          "quick_skips": "10000",
+          "holds": "0",
+          "passes": "1111",
+          "receiver": "RECEIVING",
+          "scan": "SCANNER",
+          "render_avg_us": "6083",
+          "render_max_us": "66785"
+        },
+        "state": {
+          "metadata_on": "1",
+          "configure": "ESP_OK",
+          "blocks": "95538",
+          "epoch": "10006",
+          "generation": "10006",
+          "center": "444952500",
+          "flags": "0x08000",
+          "flags_seen": "0x1c123",
+          "failed_controls": "0",
+          "usb_errors": "0",
+          "known_lost": "0",
+          "internal_free": "33855"
+        },
+        "gate": {
+          "used": "1",
+          "expected": "444965000",
+          "landed": "0",
+          "accepted": "63340",
+          "wrong_center": "1320",
+          "uncertain": "0",
+          "errors": "0",
+          "settling": "10005",
+          "landings": "10005",
+          "generations": "10004",
+          "side_epochs": "0",
+          "losses": "0",
+          "land_ms_last": "249",
+          "land_ms_avg": "226"
+        },
+        "phases": {
+          "queue": {
+            "n": "256",
+            "min": "78",
+            "median": "8177",
+            "p95": "15966",
+            "p99": "18416",
+            "max": "20052"
+          },
+          "drain": {
+            "n": "256",
+            "min": "102990",
+            "median": "123964",
+            "p95": "132961",
+            "p99": "133976",
+            "max": "133989"
+          },
+          "tuner": {
+            "n": "256",
+            "min": "24300",
+            "median": "24426",
+            "p95": "26527",
+            "p99": "26580",
+            "max": "26610"
+          },
+          "frontend": {
+            "n": "256",
+            "min": "6910",
+            "median": "6927",
+            "p95": "6954",
+            "p99": "6975",
+            "max": "7115"
+          },
+          "fifo": {
+            "n": "256",
+            "min": "3255",
+            "median": "3274",
+            "p95": "3306",
+            "p99": "3321",
+            "max": "3438"
+          },
+          "resume_to_iq": {
+            "n": "256",
+            "min": "33717",
+            "median": "33983",
+            "p95": "34197",
+            "p99": "34222",
+            "max": "34235"
+          },
+          "request_to_iq": {
+            "n": "256",
+            "min": "175972",
+            "median": "204319",
+            "p95": "209808",
+            "p99": "215975",
+            "max": "218060"
+          },
+          "request_to_guard": {
+            "n": "256",
+            "min": "210598",
+            "median": "238721",
+            "p95": "244273",
+            "p99": "250458",
+            "max": "252427"
+          }
+        },
+        "timing": "RTL_DV_ACQ_TIMING retunes=256 kept=256 unfinished=0 combined_bandwidth=0 unit=us"
+      }
+    },
+    {
+      "run": "r776-8k4",
+      "target": 2000,
+      "completion": "14:35:11 PASS retunes=2001 seconds=690 patterns={}",
+      "source_sha256": {
+        "r776-8k4.out": "f4fd0358dbbab513c23101de5f661e2372388c90d5fca942df2b3779ffbaa81f",
+        "r776-8k4-checkpoints.jsonl": "5b69c8cf9921c5a8d2acc4e2737bc57eda13df8bebb945e5339b259a05732f79",
+        "r776-8k4-serial.log": "5f94c20aa2f53fe6bdad7b082ce7bfad7ecc3d2307ae0d484036f1ec4e0520ec"
+      },
+      "checkpoint": {
+        "name": "r776-8k4",
+        "settings": "metadata=1 grace=2 guard=10000 bytes=8192 count=4 interval=280",
+        "label": "at-2000",
+        "retunes": 2001,
+        "seconds": 661.2,
+        "ms_per_retune": 330.5,
+        "patterns": {},
+        "status": {
+          "tune": "2003/0",
+          "blocks": "23039",
+          "gaps": "0",
+          "loss": "0",
+          "settle_skipped": "3450",
+          "ring_drops": "0",
+          "ring_max": "820",
+          "worker_busy_pm": "364",
+          "blk_us_avg": "2550",
+          "blk_us_max": "4005",
+          "wrong_rate": "0"
+        },
+        "ui": {
+          "visited": "2002",
+          "quick_skips": "2001",
+          "holds": "0",
+          "passes": "222",
+          "receiver": "RECEIVING",
+          "scan": "SCANNER",
+          "render_avg_us": "5844",
+          "render_max_us": "59656"
+        },
+        "state": {
+          "metadata_on": "1",
+          "configure": "ESP_OK",
+          "blocks": "68460",
+          "epoch": "2008",
+          "generation": "2008",
+          "center": "444990000",
+          "flags": "0x08000",
+          "flags_seen": "0x1c123",
+          "failed_controls": "0",
+          "usb_errors": "0",
+          "known_lost": "0",
+          "internal_free": "33831"
+        },
+        "gate": {
+          "used": "1",
+          "expected": "444890000",
+          "landed": "0",
+          "accepted": "23099",
+          "wrong_center": "1446",
+          "uncertain": "0",
+          "errors": "0",
+          "settling": "2007",
+          "landings": "2007",
+          "generations": "2006",
+          "side_epochs": "0",
+          "losses": "0",
+          "land_ms_last": "140",
+          "land_ms_avg": "139"
+        },
+        "phases": {
+          "queue": {
+            "n": "256",
+            "min": "3319",
+            "median": "6265",
+            "p95": "19028",
+            "p99": "19953",
+            "max": "20078"
+          },
+          "drain": {
+            "n": "256",
+            "min": "55842",
+            "median": "66963",
+            "p95": "67944",
+            "p99": "68044",
+            "max": "68395"
+          },
+          "tuner": {
+            "n": "256",
+            "min": "24293",
+            "median": "24377",
+            "p95": "26443",
+            "p99": "26496",
+            "max": "26745"
+          },
+          "frontend": {
+            "n": "256",
+            "min": "6910",
+            "median": "6930",
+            "p95": "6960",
+            "p99": "7007",
+            "max": "7040"
+          },
+          "fifo": {
+            "n": "256",
+            "min": "3256",
+            "median": "3288",
+            "p95": "3318",
+            "p99": "3362",
+            "max": "3544"
+          },
+          "resume_to_iq": {
+            "n": "256",
+            "min": "16511",
+            "median": "16754",
+            "p95": "16944",
+            "p99": "16976",
+            "max": "17001"
+          },
+          "request_to_iq": {
+            "n": "256",
+            "min": "121241",
+            "median": "124408",
+            "p95": "139539",
+            "p99": "141170",
+            "max": "141698"
+          },
+          "request_to_guard": {
+            "n": "256",
+            "min": "138647",
+            "median": "141831",
+            "p95": "156983",
+            "p99": "158416",
+            "max": "159143"
+          }
+        },
+        "timing": "RTL_DV_ACQ_TIMING retunes=256 kept=256 unfinished=0 combined_bandwidth=0 unit=us"
+      }
+    },
+    {
+      "run": "r776-4k4",
+      "target": 2000,
+      "completion": "14:47:35 PASS retunes=2018 seconds=609 patterns={}",
+      "source_sha256": {
+        "r776-4k4.out": "e6e1f9cdc4645da69f64e8ef76d205b3379a41515bdd239a48d2b21038426f12",
+        "r776-4k4-checkpoints.jsonl": "33960be42bb59946b8fe14433c06e6f03072b2d8a522fea2d558f73c236183b2",
+        "r776-4k4-serial.log": "9995167c106853aefa066f1602e016dfbd36544312c48d8b03d840c6668b27d6"
+      },
+      "checkpoint": {
+        "name": "r776-4k4",
+        "settings": "metadata=1 grace=2 guard=10000 bytes=4096 count=4 interval=280",
+        "label": "at-2000",
+        "retunes": 2018,
+        "seconds": 579.7,
+        "ms_per_retune": 287.3,
+        "patterns": {},
+        "status": {
+          "tune": "2021/0",
+          "blocks": "46078",
+          "gaps": "0",
+          "loss": "0",
+          "settle_skipped": "5239",
+          "ring_drops": "0",
+          "ring_max": "820",
+          "worker_busy_pm": "420",
+          "blk_us_avg": "1335",
+          "blk_us_max": "2277",
+          "wrong_rate": "0"
+        },
+        "ui": {
+          "visited": "2020",
+          "quick_skips": "2019",
+          "holds": "0",
+          "passes": "224",
+          "receiver": "RECEIVING",
+          "scan": "SCANNER",
+          "render_avg_us": "6963",
+          "render_max_us": "59611"
+        },
+        "state": {
+          "metadata_on": "1",
+          "configure": "ESP_OK",
+          "blocks": "135723",
+          "epoch": "2027",
+          "generation": "2027",
+          "center": "444890000",
+          "flags": "0x08000",
+          "flags_seen": "0x1c123",
+          "failed_controls": "0",
+          "usb_errors": "0",
+          "known_lost": "0",
+          "internal_free": "33875"
+        },
+        "gate": {
+          "used": "1",
+          "expected": "444902500",
+          "landed": "0",
+          "accepted": "46214",
+          "wrong_center": "1200",
+          "uncertain": "0",
+          "errors": "0",
+          "settling": "4052",
+          "landings": "2026",
+          "generations": "2025",
+          "side_epochs": "0",
+          "losses": "0",
+          "land_ms_last": "94",
+          "land_ms_avg": "96"
+        },
+        "phases": {
+          "queue": {
+            "n": "256",
+            "min": "136",
+            "median": "14401",
+            "p95": "22404",
+            "p99": "24305",
+            "max": "27398"
+          },
+          "drain": {
+            "n": "256",
+            "min": "25856",
+            "median": "25977",
+            "p95": "31975",
+            "p99": "33767",
+            "max": "33928"
+          },
+          "tuner": {
+            "n": "256",
+            "min": "24288",
+            "median": "24406",
+            "p95": "26489",
+            "p99": "26544",
+            "max": "26640"
+          },
+          "frontend": {
+            "n": "256",
+            "min": "6911",
+            "median": "6927",
+            "p95": "6957",
+            "p99": "7013",
+            "max": "7241"
+          },
+          "fifo": {
+            "n": "256",
+            "min": "3257",
+            "median": "3276",
+            "p95": "3287",
+            "p99": "3307",
+            "max": "3340"
+          },
+          "resume_to_iq": {
+            "n": "256",
+            "min": "7953",
+            "median": "8155",
+            "p95": "8336",
+            "p99": "8372",
+            "max": "8380"
+          },
+          "request_to_iq": {
+            "n": "256",
+            "min": "69205",
+            "median": "84380",
+            "p95": "93373",
+            "p99": "95886",
+            "max": "102333"
+          },
+          "request_to_guard": {
+            "n": "256",
+            "min": "86557",
+            "median": "101758",
+            "p95": "110850",
+            "p99": "113226",
+            "max": "119707"
+          }
+        },
+        "timing": "RTL_DV_ACQ_TIMING retunes=256 kept=256 unfinished=0 combined_bandwidth=0 unit=us"
+      }
+    }
+  ]
+}

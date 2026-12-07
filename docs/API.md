@@ -1,7 +1,7 @@
 # esp_rtl_sdr public API — design contract
 
 **Header:** [`include/esp_rtl_sdr.h`](../include/esp_rtl_sdr.h)  
-**Version:** 0.9.6
+**Version:** 0.99.0
 **Full parameter / return / example reference:** [`API_REFERENCE.md`](API_REFERENCE.md)
 
 This document is the **design contract** (invariants, threading, ABI growth).  
@@ -276,3 +276,87 @@ covers device capabilities, identity, recovery and board controls. Its
 covers both public headers and byte-associated metadata. The
 [dated Osmocom comparison](LIBRTLSDR_PARITY_2026-11-09.md) distinguishes implemented
 differences from physical acceptance and future proposals.
+
+### Pending USB close
+
+A failed close retains device ownership. Temporary probe opens are blocked until the retained close succeeds; hub power-cycle can return BUSY during this interval. Disconnect remains pending/FAULT until active attachment ownership retires and close succeeds. Do not start a replacement stream while teardown is pending.
+
+### Progress diagnostics
+
+The new esp_rtl_sdr_get_progress API reports acquisition transport progress
+separately from consumer delivery. See API_REFERENCE.md for the state,
+deadline and timestamp contract. Steady-state transport faults retain USB
+ownership; they do not authorize cancellation. No hard real-time watchdog
+guarantee or RF-validity guarantee is implied.
+
+### Temporary identification ownership
+
+Discovery-only identification reserves the USB address until its SDK handle closes. A known detached probe or probe with outstanding EP0 ownership cannot be promoted. A deferred close retains its claim. Discovery can temporarily omit a contended address; applications must tolerate asynchronous detach after READY.
+
+**Research branch control ownership:** all seven live controls use latest-value coalescing per stream generation. A queued or busy return of ESP_OK is acceptance, not proof that a particular revision reached hardware. Retune/rate takes priority; AUTO and manual ladder explicitly supersede one another. A rate request supersedes older width requests; a later compatible width may follow the new rate. Route changes may cancel captured incompatible controls; newer requests survive an old completion. Stop/reset/attachment retirement cancel pending controls. Sideband setters require a successfully started streaming session and reject stop/uninstall/detach admission. Gain/mode and RTL AGC requested getters use last accepted values within the active stream, not hardware readback. Bias and bandwidth getters prefer pending requests, falling back to the retained/applied shadow after terminal outcomes. An unapplied bias ON does not survive stop; a pending OFF prevents bias retention. A successful already-applied ON may still be retained by public stop. Existing acquisition metadata and events remain necessary for configuration certainty; full applied-state synchronization and native qualification are pending.
+
+### P0 lifecycle and query candidate (not qualified)
+
+Fault, observed detach and uninstall close the current mailbox generation; stale completions cannot acknowledge newer work. Start opens admission only after the STARTING-to-STREAMING transition and a guarded lifecycle predicate. Live rate requests preserve original and quantized values separately. Requested getters remain shadows, not hardware readback. Applied compound queries may return ESP_RTL_SDR_ERR_BUSY while an EP0 operation owns the control path; retry outside callbacks. Legacy callback IQ with uncertain configuration carries ESP_RTL_SDR_IQ_FLAG_CONTROL_UNCERTAIN and zero frequency_hz; capture metadata likewise marks uncertainty. Consumers must reject uncertain RF labels. Untagged raw reads cannot convey that metadata. Callback ownership permits overlapping callback invocations; external owners must quiesce API users before destroying a handle. Callback total ordering and hardware verification remain open.
+
+### P0 integrated research candidate (unreleased)
+The revision mailbox has eight live control slots including PPM. PPM updates
+are accepted independently of RF frequency and captured by the retune owner.
+HF direct threshold is a requested preference, captured at start/retune;
+its getter is not hardware readback. Compatible captured sideband work is
+serviced before resume in a successful retune window; new publications wait
+for another window. A failed rate write remains uncertain after an RF-only
+success; reprogram rate successfully before trusting rate metadata.
+RATE_CHANGED/RETUNED completion ownership persists through callbacks, with
+EP0 released. Stop may return BUSY during that completion, and must be
+retried outside callbacks. Unrelated events are not globally ordered.
+Host and IDF 5.5.4 compile gates passed; IDF 6.1 and physical qualification
+are still outstanding. Acceptance is not proof of applied configuration.
+
+
+Configuration validators reject invalid delivery-mode and preset representations with ESP_ERR_INVALID_ARG.
+
+### Experimental P1 benchmark interface
+
+The optional P1 functions are benchmark-only and available when
+`CONFIG_ESP_RTL_SDR_P1` is enabled. They do not change existing public driver
+defaults or the control mailbox contract. See [P1 optimization](EP0_OPTIMIZATION.md)
+for scope, firmware instructions and qualification status. `SYNC` remains the
+default executor and `PROGRAM` is opt-in; the measured headless latency effect
+and full-firmware catch limits are recorded in the [P1 qualification report](research/P1_TAB5_QUALIFICATION_2026-12-06.md).
+
+The public header is `esp_rtl_sdr_p1.h`:
+
+```c
+/* Include esp_rtl_sdr.h and esp_rtl_sdr_p1.h; sdr is an installed handle. */
+rtl_p1_stats_t stats;
+rtl_ep0_trace_t trace;
+
+/* IDLE, before start; enable PROGRAM and bounded trace capture. */
+ESP_ERROR_CHECK(rtl_p1_configure(sdr, true, true));
+ESP_ERROR_CHECK(esp_rtl_sdr_start_hz(sdr, 453000000, 240000));
+
+/* STREAMING, Blog V4/V4L only; at most slots 0 and 1. */
+ESP_ERROR_CHECK(rtl_p1_prepare(sdr, 0, 453000000));
+ESP_ERROR_CHECK(rtl_p1_execute(sdr, 0));
+ESP_ERROR_CHECK(rtl_p1_stats(sdr, &stats, false)); /* false keeps counters */
+if (stats.attempts != 0) {
+    (void)rtl_p1_trace(sdr, stats.attempts - 1, &trace);
+}
+```
+
+`rtl_p1_configure(handle, engine, trace)` is idle-only and enables PROGRAM
+dispatch and/or bounded tracing. `rtl_p1_prepare(handle, slot, rf_hz)` normalizes
+supported V4/V4L frequencies when streaming configuration is
+certain; it captures the current epoch/configuration and invalidates on a
+changed stream state. `rtl_p1_execute(handle, slot)` publishes the prepared
+frequency; it returns `ESP_OK` when queued or applied, not proof of RF lock.
+`rtl_p1_stats(handle, out, clear)` returns the snapshot before any clear and
+reports attempts, kept records, programs,
+submissions, waits, plan hits, storage sizes, sequence/completion/result and
+waiter time; `clear=true` then resets the selected live counters and bounded
+trace ring. This API clear is distinct from benchmark serial `CLEAR`, which
+only clears the benchmark's saved output snapshot. The
+`rtl_p1_trace` ordinal is a total trace ordinal; only retained bounded entries
+are readable and an evicted ordinal returns `ESP_ERR_NOT_FOUND`. See the [function reference](API_REFERENCE.md#p1-opt-in-benchmark-functions) for arguments and state requirements. See the [scanner call review](research/P1_SCANNER_CALL_REVIEW.md)
+for the separate full-firmware interpretation of catch results.

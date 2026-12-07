@@ -21,6 +21,8 @@ const char *esp_rtl_sdr_get_version_string(void);
 typedef struct { int value; } esp_rtl_sdr_example_t;
 """)
         self.write("include/esp_rtl_sdr_acquisition.h", "void esp_rtl_sdr_sample_meta_default(void *out);")
+        self.write("include/esp_rtl_sdr_p1.h", "")
+        self.write("include/esp_rtl_sdr_ep0_trace.h", "")
         self.write("docs/API.md", "**Version:** 0.9.6\n")
         self.reference = "> **Version tracked:** `0.9.6`\nesp_rtl_sdr_get_version_string esp_rtl_sdr_example_t esp_rtl_sdr_sample_meta_default\n"
         self.write("docs/API_REFERENCE.md", self.reference)
@@ -39,6 +41,15 @@ typedef struct { int value; } esp_rtl_sdr_example_t;
                 self.write(file, text)
                 self.assertTrue(any("declared version" in e for e in check(self.root)[0]))
                 self.write(file, original)
+
+    def test_experimental_api_and_trace_are_covered(self):
+        self.write("include/esp_rtl_sdr_p1.h", "int rtl_p1_stats(void); typedef struct { int n; } rtl_p1_stats_t;")
+        self.write("include/esp_rtl_sdr_ep0_trace.h", "typedef struct { int n; } rtl_ep0_trace_t;")
+        errors, _, count = check(self.root)
+        self.assertEqual(count, 6)
+        self.assertEqual(len(errors), 3)
+        self.write("docs/API_REFERENCE.md", self.reference + "rtl_p1_stats rtl_p1_stats_t rtl_ep0_trace_t")
+        self.assertFalse(check(self.root)[0])
 
     def test_index_alone_is_not_coverage(self):
         self.write("docs/API_REFERENCE.md", self.reference.replace("esp_rtl_sdr_sample_meta_default", "") +

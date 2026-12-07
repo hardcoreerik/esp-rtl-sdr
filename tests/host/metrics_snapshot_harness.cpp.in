@@ -1,0 +1,74 @@
+#include "esp_rtl_sdr.h"
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include "rtl_metrics_guard.hpp"
+struct Gate {
+    std::mutex m;std::condition_variable cv;
+    bool attempted=false,finished=false;
+    void note(bool &flag){std::lock_guard<std::mutex> lk(m);flag=true;cv.notify_all();}
+    void wait(){std::unique_lock<std::mutex> lk(m);cv.wait(lk,[&]{return attempted||finished;});}
+};
+struct ObservedMutex {
+    std::mutex m;Gate *gate=nullptr;
+    void lock(){if(gate)gate->note(gate->attempted);m.lock();}
+    void unlock(){m.unlock();}
+};
+struct esp_rtl_sdr_handle {
+    mutable ObservedMutex metrics_mux;
+    esp_rtl_sdr_metrics_t metrics{};
+    std::atomic<uint32_t> frequency_hz{453000000},sample_rate_sps{240000};
+    uint32_t stream_start_ms=1;
+    std::atomic<uint32_t> preferred_sample_rate_sps{240000};
+    uint32_t usb_xfer_count=0,usb_xfer_errors=0,usb_timeouts=0,queue_high_water=0;
+    int64_t last_xfer_timestamp_us=0;
+    uint8_t logical_index=1;
+    esp_err_t last_error=ESP_OK;
+    esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
+};
+static bool handle_ok(esp_rtl_sdr_handle*h){return h!=nullptr;}
+static uint32_t now_ms(){return 1001;}
+static constexpr unsigned kQueryLockTicks=1;
+struct HandleLock {HandleLock(esp_rtl_sdr_handle*,unsigned){} bool ok(){return true;}};
+// ACTUAL_METRICS
+int main(){
+    esp_rtl_sdr_handle h;Gate gate;esp_rtl_sdr_metrics_t out{};
+    h.metrics_mux.lock();
+    h.metrics.bytes_total=0x100000000ull;
+    h.metrics.blocks_total=0;
+    h.metrics_mux.gate=&gate;
+    esp_err_t err=ESP_ERR_INVALID_STATE;
+    std::thread reader([&]{err=esp_rtl_sdr_get_metrics(&h,&out);gate.note(gate.finished);});
+    gate.wait();
+    h.metrics.blocks_total=1;
+    h.metrics_mux.unlock();
+    reader.join();
+    if(err!=ESP_OK||out.bytes_total!=0x100000000ull||out.blocks_total!=1){
+        std::printf("FAIL: torn logical snapshot bytes=%llu blocks=%u\n",(unsigned long long)out.bytes_total,out.blocks_total);return 1;
+    }
+    h.metrics_mux.gate=nullptr;
+    if(out.effective_sps!=2147483648u) return 2;
+    Gate g2;esp_rtl_sdr_stream_stats_t stats{};
+    h.metrics_mux.lock();h.usb_xfer_count=10;h.usb_xfer_errors=0;h.metrics_mux.gate=&g2;
+    std::thread stats_reader([&]{err=esp_rtl_sdr_get_stream_stats(&h,&stats);g2.note(g2.finished);});
+    g2.wait();
+    h.usb_xfer_errors=2;h.last_xfer_timestamp_us=0x100000001ll;h.metrics_mux.unlock();stats_reader.join();
+    if(err!=ESP_OK||stats.usb_transfer_count!=10||stats.usb_transfer_errors!=2||
+        stats.last_transfer_timestamp_us!=0x100000001ll||stats.samples_received!=2147483648ull||
+        stats.effective_sample_rate!=2147483648u) return 3;
+    h.metrics_mux.gate=nullptr;
+    Gate g3;esp_rtl_sdr_health_info_t health{};
+    h.metrics_mux.lock();h.metrics.sample_min=4;h.metrics.sample_max=0;h.metrics_mux.gate=&g3;
+    std::thread health_reader([&]{fill_health_info(&h,&health);g3.note(g3.finished);});
+    g3.wait();h.metrics.sample_max=252;h.metrics_mux.unlock();health_reader.join();
+    if(health.sample_min!=4||health.sample_max!=252||health.rf!=ESP_RTL_SDR_HEALTH_RF_CLIPPING) return 4;
+    h.metrics_mux.gate=nullptr;
+    set_error_unlocked(&h,ESP_RTL_SDR_ERR_USB);
+    if(esp_rtl_sdr_get_last_error(&h)!=ESP_RTL_SDR_ERR_USB||
+        esp_rtl_sdr_get_metrics(&h,&out)!=ESP_OK||out.last_error!=static_cast<uint32_t>(ESP_RTL_SDR_ERR_USB)) return 5;
+    std::puts("actual legacy metrics, stream stats, health and error snapshots: 4 scenarios PASS");
+}

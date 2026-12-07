@@ -489,6 +489,15 @@ static void test_config_validate(void)
     EXPECT_EQ_U(cfg.transfer_count, ESP_RTL_SDR_DEFAULT_XFER_COUNT);
     EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_OK);
 
+    EXPECT_EQ_U(cfg.retune_drain_grace_ms, 0);
+    cfg.retune_drain_grace_ms = 5;
+    EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_OK);
+    cfg.retune_drain_grace_ms = 800;
+    EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_OK);
+    cfg.retune_drain_grace_ms = 801;
+    EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_ERR_INVALID_ARG);
+    cfg.struct_size = offsetof(esp_rtl_sdr_config_t, retune_drain_grace_ms);
+    EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_OK);
     cfg.struct_size = 1;
     EXPECT_EQ_I(esp_rtl_sdr_config_validate(&cfg), ESP_ERR_INVALID_ARG);
 

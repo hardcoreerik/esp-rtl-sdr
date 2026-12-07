@@ -91,8 +91,8 @@ extern "C" {
 
 /** Semantic version of this public header / binary API. */
 #define ESP_RTL_SDR_VERSION_MAJOR 0
-#define ESP_RTL_SDR_VERSION_MINOR 9
-#define ESP_RTL_SDR_VERSION_PATCH 6
+#define ESP_RTL_SDR_VERSION_MINOR 99
+#define ESP_RTL_SDR_VERSION_PATCH 0
 /** 1 while experimental prerelease; 0 for stable X.Y.Z. */
 #define ESP_RTL_SDR_VERSION_IS_PRERELEASE 0
 /** Token for prerelease suffix (stringized into VERSION_STRING when IS_PRERELEASE). */
@@ -311,6 +311,7 @@ typedef enum {
     ESP_RTL_SDR_EVT_PASSPORT_PROGRESS = 10, /**< payload: passport_entry */
     ESP_RTL_SDR_EVT_IQ_BLOCK_EX = 12, /**< opt-in borrowed payload: see esp_rtl_sdr_acquisition.h */
     ESP_RTL_SDR_EVT_PASSPORT_DONE = 11,     /**< payload: rate_passport */
+    ESP_RTL_SDR_EVT_RATE_CHANGED = 14,      /**< payload: uint32_t sample_rate_sps; sent just before EVT_RETUNED */
 } esp_rtl_sdr_event_t;
 
 /**
@@ -459,7 +460,7 @@ typedef struct {
     const uint8_t *data;
     size_t bytes;          /**< always even; multiple of 2 */
     uint32_t sequence;     /**< monotonic per stream, wraps */
-    uint32_t frequency_hz; /**< LO after last successful tune */
+    uint32_t frequency_hz; /**< LO after last successful tune, or zero if configuration uncertain */
     uint32_t sample_rate_sps;
     int64_t host_timestamp_us; /**< esp_timer_get_time() style; 0 if unknown */
     /**
@@ -477,6 +478,7 @@ typedef struct {
 #define ESP_RTL_SDR_IQ_FLAG_NONE           0u
 #define ESP_RTL_SDR_IQ_FLAG_SHORT_TRANSFER (1u << 0) /**< URB shorter than transfer_bytes */
 #define ESP_RTL_SDR_IQ_FLAG_OVERRUN        (1u << 1) /**< free-slot / filled-queue miss */
+#define ESP_RTL_SDR_IQ_FLAG_CONTROL_UNCERTAIN (1u << 2) /**< Hardware configuration is uncertain; reject RF labels. */
 
 /** bind_device_index sentinel: claim the first USB address not owned by another handle. */
 #define ESP_RTL_SDR_BIND_ANY ((size_t)(-1))
@@ -705,6 +707,10 @@ typedef struct {
     size_t bind_device_index;
     /** Optional exact serial match. Empty = ignore. */
     char bind_serial[32];
+    /** Hot-retune natural-drain diagnostic threshold in ms. 0 = 800 ms; 1..800 logs an overrun.
+     * Normal retunes never halt/flush a healthy endpoint; hard natural-drain limit is 800 ms.
+     * Shorter thresholds do not authorize cancellation. Stop/recovery have separate policies. */
+    uint32_t retune_drain_grace_ms;
 } esp_rtl_sdr_config_t;
 
 typedef struct {
@@ -896,6 +902,71 @@ esp_err_t esp_rtl_sdr_get_device_info(esp_rtl_sdr_handle_t handle,
 esp_err_t esp_rtl_sdr_get_metrics(esp_rtl_sdr_handle_t handle,
                                      esp_rtl_sdr_metrics_t *out_metrics);
 
+/** Watchdog observation; not RF lock or sample continuity proof. */
+typedef enum {
+    ESP_RTL_SDR_PROGRESS_IDLE = 0,
+    ESP_RTL_SDR_PROGRESS_TRANSITION,
+    ESP_RTL_SDR_PROGRESS_RECOVERING,
+    ESP_RTL_SDR_PROGRESS_DETACHED,
+    ESP_RTL_SDR_PROGRESS_WAITING,
+    ESP_RTL_SDR_PROGRESS_HEALTHY,
+    ESP_RTL_SDR_PROGRESS_BACKPRESSURE,
+    ESP_RTL_SDR_PROGRESS_NO_CONSUMER,
+    ESP_RTL_SDR_PROGRESS_FAULT,
+} esp_rtl_sdr_progress_state_t;
+
+typedef enum {
+    ESP_RTL_SDR_PROGRESS_FAULT_NONE = 0,
+    ESP_RTL_SDR_PROGRESS_FAULT_NO_URBS,
+    ESP_RTL_SDR_PROGRESS_FAULT_NO_COMPLETION,
+    ESP_RTL_SDR_PROGRESS_FAULT_NO_IQ,
+} esp_rtl_sdr_progress_fault_t;
+
+typedef enum {
+    ESP_RTL_SDR_TRANSPORT_FAULT_NONE = 0,
+    ESP_RTL_SDR_TRANSPORT_FAULT_WATCHDOG,
+    ESP_RTL_SDR_TRANSPORT_FAULT_DRAIN_TIMEOUT,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RESUME_OWNERSHIP,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RESUME_INTERRUPTED,
+    ESP_RTL_SDR_TRANSPORT_FAULT_SUBMIT,
+    ESP_RTL_SDR_TRANSPORT_FAULT_COMPLETION,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_LIMIT,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_FLUSH,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_RETIREMENT,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_DETACH,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_CLEAR,
+    ESP_RTL_SDR_TRANSPORT_FAULT_RECOVERY_BOUNDARY,
+} esp_rtl_sdr_transport_fault_t;
+
+/** Independently sampled progress counters since stream start. Milliseconds
+ * are boot-relative modulo 2^32; count zero means timestamp unavailable.
+ * Pull publish means accepted into ring, not application read. Callback
+ * return means delivery path returned, not that application decoded IQ.
+ * Fault reason is latched until next start; NONE can coexist with a
+ * non-watchdog driver FAULT. Snapshot is diagnostic, not transactional. */
+typedef struct {
+    size_t struct_size;
+    esp_rtl_sdr_progress_state_t status;
+    esp_rtl_sdr_progress_fault_t watchdog_fault;
+    uint32_t observed_ms, last_poll_ms, watchdog_budget_ms, outstanding_urbs;
+    uint32_t submit_count, last_submit_ms;
+    uint32_t completion_count, last_completion_ms;
+    uint32_t iq_count, last_iq_ms;
+    uint32_t pull_publish_count, last_pull_publish_ms;
+    uint32_t callback_return_count, last_callback_return_ms;
+    bool control_inflight, transition_active;
+    uint32_t successful_completion_count, last_successful_completion_ms;
+    uint32_t failed_completion_count, canceled_completion_count, timeout_completion_count;
+    uint32_t failed_submit_count, retirement_count;
+    uint32_t recovery_attempt_count, recovery_resume_count, recovery_failure_count;
+    esp_rtl_sdr_transport_fault_t transport_fault;
+    esp_err_t transport_error;
+} esp_rtl_sdr_progress_t;
+
+/** Set struct_size=sizeof(*out) before calling. No allocation. */
+esp_err_t esp_rtl_sdr_get_progress(esp_rtl_sdr_handle_t handle,
+                                  esp_rtl_sdr_progress_t *out);
+
 /* -------------------------------------------------------------------------- */
 /* Streaming                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -939,12 +1010,15 @@ esp_err_t esp_rtl_sdr_retune_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_
 /**
  * Stop stream and run cleanup. Idempotent if already idle.
  * Blocks up to timeout_ms for USB cleanup (0 = DEFAULT_STOP_TIMEOUT_MS).
- * Drains live bulk URBs (same order as retune pause) before freeing the
- * transfer pool; returns ESP_RTL_SDR_ERR_TIMEOUT and leaves FAULT if drain
+ * Drains live bulk URBs before freeing the transfer pool. Stop may use a
+ * bounded cancellation fallback (unlike normal retunes). Returns
+ * ESP_RTL_SDR_ERR_TIMEOUT and leaves FAULT if drain
  * cannot reach live_urbs==0 (pool is not freed while transfers may be in
  * flight - avoids Tab5 HCD assert on stop->start).
  * On TIMEOUT: interface may remain claimed, bulk pool may be kept, and full
- * idle cleanup is not performed (retry stop until drain succeeds).
+ * idle cleanup is not performed (retry stop until cleanup succeeds).
+ * Outstanding control transfers also cause a timeout; interface release
+ * failure returns ESP_RTL_SDR_ERR_USB and retains the claim and FAULT.
  * Emits EVT_STOPPED once when leaving STREAMING/STOPPING/FAULT-with-stream.
  */
 esp_err_t esp_rtl_sdr_stop(esp_rtl_sdr_handle_t handle, uint32_t timeout_ms);
@@ -952,9 +1026,10 @@ esp_err_t esp_rtl_sdr_stop(esp_rtl_sdr_handle_t handle, uint32_t timeout_ms);
 /**
  * Clear FAULT back to IDLE if hardware allows (no open stream).
  * If still streaming / starting / stopping, returns ERR_BUSY.
- * Refuses while live URBs are outstanding (ERR_BUSY) and keeps FAULT; does
- * not clear state/metrics. Caller should retry esp_rtl_sdr_stop() until drain
- * succeeds, then reset. Clears metrics counters on success.
+ * Refuses while bulk/control transfers, interface ownership, an EP0 window,
+ * startup or detach remain outstanding (ERR_BUSY); does not clear state/metrics.
+ * Caller should retry esp_rtl_sdr_stop() until cleanup succeeds, then reset.
+ * Clears metrics counters on success.
  */
 esp_err_t esp_rtl_sdr_reset(esp_rtl_sdr_handle_t handle);
 
@@ -990,6 +1065,17 @@ esp_err_t esp_rtl_sdr_get_center_freq(esp_rtl_sdr_handle_t handle, uint32_t *out
  * - STREAMING: returns ERR_BUSY (rate change requires stop/start in Phase 1).
  */
 esp_err_t esp_rtl_sdr_set_sample_rate(esp_rtl_sdr_handle_t handle, uint32_t sample_rate_sps);
+
+/**
+ * Change the sample rate of a RUNNING stream without stop/start.
+ * - STREAMING: queues the rate, drains in-flight transfers, writes the resampler registers, re-applies the front
+ *   end at the current frequency, discards samples queued at the old rate and begins a new acquisition epoch
+ *   (like a hot retune). Emits ESP_RTL_SDR_EVT_RATE_CHANGED then ESP_RTL_SDR_EVT_RETUNED. Samples around the change
+ *   are blanked for roughly the cost of a hot retune. Each iq_block carries its own sample_rate_sps.
+ * - Any other state: ESP_RTL_SDR_ERR_NOT_STREAMING (use esp_rtl_sdr_set_sample_rate before start).
+ * Does not touch bias, gain mode or RTL AGC.
+ */
+esp_err_t esp_rtl_sdr_set_sample_rate_live(esp_rtl_sdr_handle_t handle, uint32_t sample_rate_sps);
 
 /**
  * Get last applied or preferred sample rate (Hz).

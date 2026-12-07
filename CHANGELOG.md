@@ -1,6 +1,60 @@
 # Changelog — esp-rtl-sdr
 
+## 0.99.0 (Git tag `v0.99`)
+
+Use the Git ref `v0.99` to pin this driver. The component manifest and runtime version API report `0.99.0`.
+
+This version includes streaming retune recovery, fences queued IQ across live rate changes, and includes the opt-in P1 EP0 execution path. Synchronous tuning remains the default. The Tab5 measurements below identify the revisions exercised on hardware.
+
+## P1 EP0 research candidate (unreleased)
+
+- Add opt-in EP0 instrumentation, bounded USB client-loop dispatch and two prepared V4/V4L benchmark slots. Production defaults are unchanged. That research candidate carried no hardware qualification or retune latency claim.
+
+## P1 EP0 qualification (unreleased; integrated P0+P1)
+
+- Qualified integrated revision `8f7f376262a43ce0c4c76209c1eb8fca2c313cf4` on a Tab5 with an RTL-SDR Blog V4L and conducted RF witness. P1 remains default-off and opt-in (`SYNC` is the default; `PROGRAM` is experimental).
+- In paired headless `4x4096` runs, `PROGRAM` reduced median `metadata_us` by `0.948 ms` and same-block `guarded_rf_us` by `0.873 ms` versus `SYNC`; prepared plans were neutral within boot jitter.
+- Full OrcSDR scanning was neutral on identified catches (`11/40` for both modes), with zero USB errors or ring drops. The secondary PROGRAM mix/real-capture/silent-false-lock sweep was not run. See the [P1 Tab5 qualification report](docs/research/P1_TAB5_QUALIFICATION_2026-12-06.md).
+
+## Research candidate (unreleased; not hardware-qualified)
+## P0 research milestone 5 (unreleased)
+- Bound compatible sideband service during successful retunes, fence retune event pairs, independently own PPM revisions, capture HF route preference, and preserve rate uncertainty after partial writes. Integrated host and ESP-IDF 5.5.4 build gates passed; IDF 6.1 and hardware gates pending.
+
+
+- P0 lifecycle epoch fences, coherent requested views, requested/exact rate preservation, callback ownership and guarded metrics reconciliation, uncertainty signaling and nonblocking applied queries. Full integrated qualification remains open.
+
 > **Current-status clarification (2026-11-04, documentation only):** V4, V4L, V3c, Nooelec SMArt V5 and E4000/XTR are all implemented driver profiles. The maintainer confirms E4000 works **in OrcSDR within its tuning range**, with invalid out-of-range dashboard tune requests correctly suppressed. Broader RF calibration and long-soak evidence are still needed. The v0.9.4 E4000 release was **historically described as experimental**; its original wording below is preserved to record what was known at publication. This clarification is not a new driver release or a retroactive v0.9.4 qualification. See [current driver truth](PROJECT_TRUTH.md) and [profiles](docs/PROFILES.md).
+
+## Unreleased
+
+- **P0 control ownership milestone 3 (research, not qualified):** all live sideband requests now share the revision-owned mailbox; atomic retune priority, revision-specific cross-control cancellation, requested shadows, pending bias OFF retention fence and actual worker regressions. Focused host and sanitizer tests pass; full suite/native/hardware qualification outstanding.
+
+- **P0 control ownership (research milestone, not qualified):** route live frequency and rate requests through a revision-owned SMP mailbox, snapshot after natural drain, guard old callers by stream generation, and retire only the captured revisions. Focused source-extracted worker and mailbox tests pass with host mocks and ASan/UBSan; full host, ESP-IDF and physical qualification pending. Sideband races remain.
+
+- **P0 probe attachment:** reserve USB claims during temporary identification, fence promotion against observed detach and outstanding control ownership, preserve deferred close claims, and synchronize candidate claim reads. 28 host suites and native build pass; physical hotplug and multi-handle tests pending.
+
+- **7760112 hardware ladder:** 10,000 target on 4 x 16 KiB (10002/0), 2,000 on 4 x 8 KiB (2003/0) and 4 x 4 KiB (2021/0), zero reported USB errors/gaps/loss/ring drops. Median first IQ 204.319/124.408/84.380 ms respectively (256-retune windows). Reception equivalence and newer revisions remain unqualified. See docs/RETUNE_USB_RELIABILITY.md.
+
+- **P0 transport outcomes:** structured completion, submission, retirement and recovery counters plus latched bulk fault classification. Atomic recovery counters. Rebuild against the extended progress header; 27 host suites and native build pass.
+
+- **P0 recovery metadata:** require FIFO reset and a new discontinuity-marked recovery epoch before tagged acquisition resumes; retain tuning generation and rearm configured guard. Fail closed on uncertain configuration, reset failure or detach. 27 host suites and native build pass.
+
+- **P0 lifecycle admission:** reserve public stop ownership before releasing API lock; defer disconnect/start/reset/select/uninstall and skip forced endpoint commands after observed detach. 27 host suites and native build pass.
+
+- **P0 progress watchdog:** detect steady-state missing URBs, USB completions or IQ without forced cancellation; expose structured transport and delivery progress through esp_rtl_sdr_get_progress. 27 host suites and native build pass; physical validation pending.
+
+- **P0 EP0/deferred close:** publish control retirement after final semaphore access, serialize temporary opens and retries, retain failed-close handles and claims, block new temporary opens until retirement. 26 host suites and native build pass; hardware enumeration/replug pending.
+
+- **P0 unplug ownership:** retain active attachment and claim until bulk/EP0 retirement, interface release and device close succeed; defer safely on contention, refuse rebind/uninstall on failed close. No forced cancellation in client detach path. Host and native build verified; physical hotplug pending.
+
+- **7760112 follow-up smoke (2026-12-05):** flashed and passed 100-retune target (106/0 checkpoint, no reported gaps/losses/ring drops/USB errors), 4 x 16 KiB at 240 kS/s. Median 203.608 ms to first IQ, 116 timing rows. Extended soak and reception comparison remain open.
+
+- **Tab5 retune reliability checkpoint (2026-12-05):** driver `e2a8504` completed 10,000 target retunes (10,002 successful device counter, zero failed) with 4 x 16 KiB at 240 kS/s, natural drain, no reported USB errors, gaps, losses, ring drops or device faults. Host capture interrupted at 12:04 and reattached; at-8000 timing window (256 retunes) median 204.083 ms / max 218.161 ms to first IQ. Not a reception-equivalence or newer-revision certification. See [evidence and limitations](docs/RETUNE_USB_RELIABILITY.md).
+
+- **Acquisition metadata needs far less internal RAM.** The 64-entry read-metadata queue is allocated apart from the internal acquisition block, so the heap can place it in external RAM. On an application with a small internal pool the previous 17 KB internal block left about 1 KB of DMA-capable memory.
+- **Bias survives stop/start on the same dongle.** `esp_rtl_sdr_stop` no longer clears the bias request or switches the bias pin off when the owner had bias ON on a bias-capable dongle (V4, V4L); the next `esp_rtl_sdr_start` on the same device restores it. Uninstall, a failed start, reset, detach, any bias error and a fresh handle still start with bias OFF, and dongles without bias are untouched. Nothing is persisted: a reboot or power cycle always starts OFF.
+- **New `esp_rtl_sdr_set_sample_rate_live()` and `ESP_RTL_SDR_EVT_RATE_CHANGED`.** Changes the sample rate of a streaming receiver using the hot-retune window (drain, resampler records, IF restore, tune, pull-ring reset, new acquisition epoch) instead of stop/start. `esp_rtl_sdr_set_sample_rate` still returns `ERR_BUSY` while streaming.
+- **Historical status (before the December 5 reliability tests):** 20/20 host suites passed; live-rate and bias persistence paths still need targeted hardware checks. The 10,000-retune V4L result above is limited to e2a8504; other profiles and newer driver revisions remain unqualified.
 
 ## 0.9.4 (2026-11-02)
 
@@ -808,3 +862,6 @@ also carries the concurrent multi-receiver foundation below.
 
 - Stand-alone **esp_rtl_sdr** rename, Phase 1 desktop-shaped API, smoke example,
   Project_truth / architecture / Roadmap, GitHub hardcoreerik/esp-rtl-sdr.
+
+
+P0 qualification fixed an undefined enum read in configuration validation and extended the stress test to three seeds and all eight concurrent control publishers.

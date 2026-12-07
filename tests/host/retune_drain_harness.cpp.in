@@ -1,0 +1,74 @@
+#include "rtl_control_mailbox.hpp"
+#include <cstdint>
+#include <cassert>
+#include <cstdio>
+#include "esp_rtl_sdr_acquisition.h"
+#include "rtl_progress.hpp"
+using TickType_t=uint32_t;
+struct esp_rtl_sdr_handle {
+    rtl_control::Mailbox<std::mutex> control_mailbox;
+    rtl_progress::Tracker progress;
+    bool streaming=true, pause_resubmit=false, ep_stall_recover=false,device_gone=false;
+    uint32_t live_urbs=3;
+    void *dev=reinterpret_cast<void*>(1);
+    esp_rtl_sdr_state_t state=ESP_RTL_SDR_STATE_STREAMING;
+    esp_err_t last_error=ESP_OK;
+};
+static TickType_t ticks,natural_done,flush_done,error_at,detach_at;
+static unsigned calls,interrupts;
+static bool flushed,flush_fail;
+static esp_rtl_sdr_handle *active;
+template<class... Args> static void ignore_log(Args&&...) {}
+#define RTL_LOGW(...) ignore_log(__VA_ARGS__)
+#define RTL_LOGE(...) ignore_log(__VA_ARGS__)
+#define RTL_LOGD(...) ignore_log(__VA_ARGS__)
+#define pdMS_TO_TICKS(x) (x)
+static TickType_t xTaskGetTickCount(){return ticks;}
+static void vTaskDelay(TickType_t ms){
+    ticks+=ms;
+    if(ticks>=detach_at) active->device_gone=true;
+    if(ticks>=error_at) active->ep_stall_recover=true;
+    if ((!flushed && ticks>=natural_done)||(flushed && ticks>=flush_done)) active->live_urbs=0;
+}
+static esp_err_t usb_host_endpoint_halt(void*,int){assert(active->pause_resubmit && calls==0);++calls;return ESP_OK;}
+static esp_err_t usb_host_endpoint_flush(void*,int){assert(calls==1);++calls;flushed=true;return flush_fail?ESP_ERR_INVALID_STATE:ESP_OK;}
+static esp_err_t usb_host_endpoint_clear(void*,int){assert(calls==2 && active->live_urbs==0);++calls;return ESP_OK;}
+static void set_error_unlocked(esp_rtl_sdr_handle*h,esp_err_t err){h->last_error=err;}
+static void acquisition_interrupt(esp_rtl_sdr_handle*,uint32_t){++interrupts;}
+// ACTUAL_DRAIN
+static void reset(esp_rtl_sdr_handle&h,unsigned natural,unsigned after_flush){
+    h.control_mailbox.close(); (void)h.control_mailbox.open();
+    h.streaming=true; h.pause_resubmit=false; h.ep_stall_recover=false; h.device_gone=false; h.live_urbs=3; h.dev=reinterpret_cast<void*>(1); h.state=ESP_RTL_SDR_STATE_STREAMING; h.last_error=ESP_OK; h.progress.reset(0); active=&h;ticks=0;calls=interrupts=0;flushed=flush_fail=false;
+    natural_done=natural;flush_done=after_flush;error_at=detach_at=10000;
+}
+int main(){
+    esp_rtl_sdr_handle h;
+    reset(h,40,1000);
+    assert(bulk_pause_and_drain(&h) && ticks==40 && calls==0 && h.live_urbs==0);
+    reset(h,40,10);
+    assert(bulk_pause_and_drain(&h,2) && ticks==40 && calls==0 && h.live_urbs==0);
+    reset(h,10000,10000);
+    assert(!bulk_pause_and_drain(&h,2) && ticks==800 && calls==0 && h.live_urbs==3 && h.pause_resubmit);
+    assert(!h.streaming && h.state==ESP_RTL_SDR_STATE_FAULT && h.last_error==ESP_RTL_SDR_ERR_TIMEOUT && interrupts==1);
+    reset(h,10000,10000);error_at=7;
+    assert(!bulk_pause_and_drain(&h,2) && ticks==7 && calls==0 && h.streaming && h.ep_stall_recover && !h.pause_resubmit);
+    reset(h,10000,10000);detach_at=7;
+    assert(!bulk_pause_and_drain(&h,2) && ticks==7 && calls==0 && h.device_gone);
+    reset(h,10000,10000);h.live_urbs=0;h.device_gone=true;
+    assert(!bulk_pause_and_drain(&h,2) && calls==0);
+    reset(h,10000,10000);h.live_urbs=0;
+    assert(bulk_pause_and_drain(&h,2) && ticks==0 && calls==0);
+    reset(h,10000,10000);h.streaming=false;
+    assert(!bulk_pause_and_drain(&h,2) && ticks==0 && calls==0);
+    reset(h,10000,10);h.pause_resubmit=true;
+    assert(drain_live_urbs(&h,5,20) && ticks==10 && calls==3);
+    reset(h,10000,10000);h.pause_resubmit=true;
+    assert(!drain_live_urbs(&h,5,20) && ticks==25 && calls==2 && h.live_urbs==3);
+    reset(h,10000,10000);h.pause_resubmit=true;flush_fail=true;
+    assert(!drain_live_urbs(&h,5,20) && calls==2 && h.live_urbs==3);
+    reset(h,10000,10000);h.pause_resubmit=true;detach_at=3;
+    assert(!drain_live_urbs(&h,5,20) && calls==0 && h.live_urbs==3);
+    reset(h,10000,10);h.pause_resubmit=true;detach_at=7;
+    assert(drain_live_urbs(&h,5,20) && calls==2 && h.device_gone);
+    std::puts("natural-only retune, timeout, error deferral and ordered stop cancellation passed");
+}

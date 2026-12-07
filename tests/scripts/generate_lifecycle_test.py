@@ -198,7 +198,8 @@ Path(sys.argv[1]).with_name("test_actual_smoke.cpp").write_text(
 uninstall = function(source, "esp_err_t esp_rtl_sdr_uninstall(")
 template = (root / "tests/host/uninstall_harness.cpp.in").read_text()
 Path(sys.argv[1]).with_name("test_actual_uninstall.cpp").write_text(
-    template.replace("// ACTUAL_UNINSTALL", uninstall))
+    template.replace("// ACTUAL_UNINSTALL", uninstall)
+            .replace("// ACTUAL_RETAINED_BIAS", function(source, "static esp_err_t clear_retained_bias(")))
 
 stream_start = source.index("esp_err_t esp_rtl_sdr_start(")
 allocation_start = min(source.index("        ret = alloc_bulk_pool(handle", stream_start),
@@ -211,16 +212,19 @@ Path(sys.argv[1]).with_name("test_actual_start_alloc.cpp").write_text(
 template = (root / "tests/host/acquisition_io_harness.cpp.in").read_text()
 functions = [function(source, name) for name in ["static size_t pull_ring_used(",
     "static size_t pull_ring_space(", "static esp_err_t acquisition_read(",
-    "esp_err_t esp_rtl_sdr_configure_acquisition(", "esp_err_t esp_rtl_sdr_read_ex("]]
+    "esp_err_t esp_rtl_sdr_configure_acquisition(", "esp_err_t esp_rtl_sdr_read_ex(",
+    "esp_err_t esp_rtl_sdr_read("]]
 # Skip the producer's forward declaration.
 producer_start = source.index("static void pull_ring_push(", source.index("static size_t pull_ring_space("))
-functions.insert(2, function(source[producer_start:], "static void pull_ring_push("))
+functions[2:2] = [function(source[producer_start:], name) for name in (
+    "static void pull_ring_push(", "static void pull_ring_reset(",
+    "static void pull_ring_publish_slot(")]
 Path(sys.argv[1]).with_name("test_actual_acquisition_io.cpp").write_text(
     template.replace("// ACTUAL_IO_FUNCTIONS", "\n".join(functions)))
 
 template = (root / "tests/host/recovery_harness.cpp.in").read_text()
 Path(sys.argv[1]).with_name("test_actual_recovery.cpp").write_text(
-    template.replace("// ACTUAL_RECOVERY", function(source, "static void bulk_recover_stall(")))
+    template.replace("// ACTUAL_RECOVERY", function(source, "static esp_err_t acquisition_recovery_epoch(") + "\n" + function(source, "static void bulk_recover_stall(")))
 
 template = (root / "tests/host/fifo_harness.cpp.in").read_text()
 reset = function(source, "static esp_err_t run_acquisition_fifo_reset(") if "static esp_err_t run_acquisition_fifo_reset(" in source else ""

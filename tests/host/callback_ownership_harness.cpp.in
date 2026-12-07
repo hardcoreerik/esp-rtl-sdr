@@ -1,0 +1,72 @@
+#include "esp_rtl_sdr.h"
+#include "reentrancy.hpp"
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+#include <condition_variable>
+#include <cstdlib>
+using TaskHandle_t=void*;
+#define portENTER_CRITICAL(x) (x)->lock()
+#define portEXIT_CRITICAL(x) (x)->unlock()
+#ifdef _MSC_VER
+#define __ATOMIC_SEQ_CST 0
+#define __atomic_load_n(p,o) (*(p))
+#define __atomic_store_n(p,v,o) (*(p)=(v))
+#define __atomic_add_fetch(p,v,o) (*(p)+=(v))
+#define __atomic_sub_fetch(p,v,o) (*(p)-=(v))
+#endif
+struct esp_rtl_sdr_handle {
+    mutable std::mutex callback_mux;
+    RtlCallbackRegistry callbacks;
+    std::atomic<bool> destroying{false};
+};
+static thread_local int identity;
+static TaskHandle_t xTaskGetCurrentTaskHandle(){return &identity;}
+[[maybe_unused]] static bool handle_live(const esp_rtl_sdr_handle*h){return h!=nullptr;}
+// ACTUAL_CALLBACK
+static std::atomic<unsigned> checks{0};
+#define CHECK(x) do{++checks;if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x);std::fflush(stdout);std::exit(1);}}while(0)
+struct Gate {
+    std::mutex m;std::condition_variable cv;unsigned phase=0;
+    void advance(unsigned p){std::lock_guard<std::mutex> lk(m);phase=p;cv.notify_all();}
+    void wait(unsigned p){std::unique_lock<std::mutex> lk(m);cv.wait(lk,[&]{return phase>=p;});}
+};
+struct Case { esp_rtl_sdr_handle h; Gate g; };
+static void nested(esp_rtl_sdr_event_t,const void*,void*ctx){
+    auto*h=static_cast<esp_rtl_sdr_handle*>(ctx);
+    CHECK(check_not_reentrant(h)==ESP_RTL_SDR_ERR_REENTRANT);
+}
+static void first(esp_rtl_sdr_event_t,const void*,void*ctx){
+    auto&c=*static_cast<Case*>(ctx);
+    CHECK(check_not_reentrant(&c.h)==ESP_RTL_SDR_ERR_REENTRANT);
+    c.g.advance(1);c.g.wait(2);
+    // The second task is now in the same handle's callback.
+    CHECK(check_not_reentrant(&c.h)==ESP_RTL_SDR_ERR_REENTRANT);
+    emit_after_unlock(&c.h,ESP_RTL_SDR_EVT_READY,nullptr,nested,&c.h);
+    CHECK(check_not_reentrant(&c.h)==ESP_RTL_SDR_ERR_REENTRANT);
+    c.g.advance(3);c.g.wait(4);
+    CHECK(check_not_reentrant(&c.h)==ESP_RTL_SDR_ERR_REENTRANT);
+}
+static void second(esp_rtl_sdr_event_t,const void*,void*ctx){
+    auto&c=*static_cast<Case*>(ctx);
+    CHECK(check_not_reentrant(&c.h)==ESP_RTL_SDR_ERR_REENTRANT);
+    c.g.advance(2);c.g.wait(3);
+    CHECK(check_not_reentrant(&c.h)==ESP_RTL_SDR_ERR_REENTRANT);
+    c.g.advance(4);
+}
+static int delivered=0;
+static void counted(esp_rtl_sdr_event_t,const void*,void*){++delivered;}
+int main(){
+    Case c;
+    std::thread a([&]{emit_after_unlock(&c.h,ESP_RTL_SDR_EVT_READY,nullptr,first,&c);});
+    c.g.wait(1);
+    CHECK(check_not_reentrant(&c.h)==ESP_OK);
+    std::thread b([&]{emit_after_unlock(&c.h,ESP_RTL_SDR_EVT_READY,nullptr,second,&c);});
+    a.join();b.join();
+    CHECK(check_not_reentrant(&c.h)==ESP_OK);
+    c.h.destroying=true;
+    emit_after_unlock(&c.h,ESP_RTL_SDR_EVT_READY,nullptr,counted,nullptr);
+    CHECK(delivered==0);
+    std::printf("actual callback ownership checks=%u PASS\n",checks.load());
+}

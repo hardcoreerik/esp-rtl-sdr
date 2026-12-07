@@ -4,7 +4,9 @@ A standalone RTL-SDR USB Host driver for **ESP32-P4**, written for ESP-IDF.
 
 `esp-rtl-sdr` is a clean-room implementation, not a port or wrapper of `librtlsdr`. It handles supported RTL2832U-based USB receivers and provides raw I/Q samples and hardware controls to ESP32-P4 applications.
 
-**Version:** 0.9.6 (pre-1.0) · **License:** AGPL-3.0-only
+**Latest release:** [v0.99](https://github.com/hardcoreerik/esp-rtl-sdr/releases/tag/v0.99) (component version 0.99.0, pre-1.0) · **License:** AGPL-3.0-only
+
+The default branch currently reports version 0.9.6. Check out `v0.99` for the latest release.
 
 ## Why this project exists
 
@@ -66,7 +68,9 @@ Clone the repository and build the included test application:
 
 ```bash
 git clone https://github.com/hardcoreerik/esp-rtl-sdr.git
-cd esp-rtl-sdr/examples/p4_serial_smoke
+cd esp-rtl-sdr
+git checkout v0.99
+cd examples/p4_serial_smoke
 idf.py set-target esp32p4
 idf.py build
 ```
@@ -81,6 +85,7 @@ From your ESP-IDF project's root directory:
 
 ```bash
 git submodule add https://github.com/hardcoreerik/esp-rtl-sdr.git components/esp_rtl_sdr
+git -C components/esp_rtl_sdr checkout v0.99
 ```
 
 This keeps the ESP-IDF component name as `esp_rtl_sdr`. For repeatable builds, pin the submodule to a tested commit or release tag.

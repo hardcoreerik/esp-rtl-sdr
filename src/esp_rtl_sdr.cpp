@@ -434,6 +434,7 @@ struct esp_rtl_sdr_handle {
     static constexpr size_t kMaxDeferredClose = 4;
     usb_device_handle_t deferred_close[kMaxDeferredClose]{};
     uint8_t deferred_claim_addr = 0;
+    uint8_t probe_release_rescans_left = 0;  /* API lock: reset by queued discovery */
 
     usb_transfer_t **bulk = nullptr;
     uint32_t bulk_num = 0;
@@ -1650,9 +1651,9 @@ static bool profile_has_hf_direct_route(RtlProfileId profile)
  * AM broadcast stations on CB channels; the direct input avoids that. */
 static bool hf_direct_route(const esp_rtl_sdr_handle *h, uint32_t rf_hz)
 {
-    return h != nullptr && profile_has_hf_direct_route(h->profile) &&
-           h->hf_direct_min_hz != 0 && rf_hz >= h->hf_direct_min_hz &&
-           rf_hz < ESP_RTL_SDR_XTAL_HZ;
+    if (h == nullptr || !profile_has_hf_direct_route(h->profile)) return false;
+    const uint32_t floor_hz = h->hf_direct_min_hz.load();
+    return floor_hz != 0 && rf_hz >= floor_hz && rf_hz < ESP_RTL_SDR_XTAL_HZ;
 }
 
 static esp_err_t run_e4000_masked_write(esp_rtl_sdr_handle *h, uint8_t reg,
@@ -3889,9 +3890,12 @@ static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate
     }
     if (has_deferred_close(h)) return false;
     if (!session_lock()) return false;
-    const bool reserved = rtl_claim_find(&s_usb_session.claims, addr) < 0 &&
-                          rtl_claim_try(&s_usb_session.claims, addr, h->logical_index);
-    if (!reserved) ++s_usb_session.claim_conflicts;
+    const bool reserved = rtl_probe_claim_try(&s_usb_session.claims, addr, h->logical_index);
+    if (!reserved) {
+        (void)rtl_claim_check_probe_contention(&s_usb_session.claims, addr, h->logical_index,
+                                                h->probe_release_rescans_left != 0 && !h->dev);
+        ++s_usb_session.claim_conflicts;
+    }
     session_unlock();
     if (!reserved) return false;
 
@@ -3961,6 +3965,10 @@ static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate
         if (promoted) h->dev = dev;
         portEXIT_CRITICAL(&h->attachment_mux);
         if (promoted) {
+            if (session_lock()) {
+                rtl_probe_claim_promote(&s_usb_session.claims, addr, h->logical_index);
+                session_unlock();
+            }
             h->open_addr = addr;
             h->usb_parent_addr = parent_addr;
             h->usb_hub_port = hub_port;
@@ -4005,7 +4013,8 @@ static void rebuild_candidate_list(esp_rtl_sdr_handle *h)
          * candidate without being touched. Only unclaimed addresses get
          * the invasive probe. */
         if (!session_lock()) return;
-        const bool held_by_other = rtl_claim_taken_by_other(&s_usb_session.claims, addrs[i], h->logical_index);
+        const bool held_by_other = rtl_claim_check_probe_contention(
+            &s_usb_session.claims, addrs[i], h->logical_index, h->probe_release_rescans_left != 0 && !h->dev);
         session_unlock();
         if (held_by_other) {
             DeviceCandidate held{};
@@ -4033,7 +4042,8 @@ static bool candidate_claimed_by_other(const esp_rtl_sdr_handle *h, uint8_t addr
     if (!session_lock()) {
         return true;
     }
-    const bool taken = rtl_claim_taken_by_other(&s_usb_session.claims, addr, h->logical_index);
+    const bool taken = rtl_claim_check_probe_contention(
+        &s_usb_session.claims, addr, h->logical_index, h->probe_release_rescans_left != 0 && !h->dev);
     session_unlock();
     return taken;
 }
@@ -4315,6 +4325,14 @@ static bool complete_pending_disconnect(esp_rtl_sdr_handle *h)
     return true;
 }
 
+static bool take_released_probe_rescan(const esp_rtl_sdr_handle *h)
+{
+    if (!session_lock()) return false;
+    const bool released = rtl_claim_take_probe_rescan(&s_usb_session.claims, h->logical_index);
+    session_unlock();
+    return released;
+}
+
 /** Pump USB completions, finish deferred disconnects, and probe queued attachments. */
 static void client_task_fn(void *arg)
 {
@@ -4338,7 +4356,14 @@ static void client_task_fn(void *arg)
         if (has_deferred_close(h) || h->device_gone) continue;
         recover_failed_enumeration(h);
         uint8_t addr = 0;
-        if (xQueueReceive(h->probe_q, &addr, 0) != pdTRUE) continue;
+        const bool queued = xQueueReceive(h->probe_q, &addr, 0) == pdTRUE;
+        const bool released = !queued && take_released_probe_rescan(h);
+        // Each ordinary request grants a small bounded chain of coalesced
+        // release-driven rescans. A retry may wait on a re-claimed address,
+        // but cannot cause indefinite probe ping-pong with another client.
+        if (queued) h->probe_release_rescans_left = 3;
+        else if (!released || h->dev || h->probe_release_rescans_left == 0) continue;
+        else --h->probe_release_rescans_left;
         const bool had_device = h->dev != nullptr;
         if (addr == 0) {
             rebuild_candidate_list(h);
@@ -7327,22 +7352,19 @@ esp_err_t esp_rtl_sdr_get_tuner_bandwidths(esp_rtl_sdr_handle_t handle,
     const auto pending_rf = control.peek(rtl_control::Kind::Frequency);
     const uint32_t rf_hz = pending_rf.revision ? static_cast<uint32_t>(pending_rf.value) : handle->frequency_hz.load();
     const auto pending_rate = control.peek(rtl_control::Kind::Rate);
-    const size_t count = measured_tuner_bandwidth_count(handle->profile, rf_hz,
-                                                        hf_direct_route(handle, rf_hz));
+    // The retune worker can publish a different HF route without the API lock.
+    // Bind the count and values to one table, selected from one route snapshot.
+    const MeasuredBandwidthList list = measured_tuner_bandwidth_list(
+        handle->profile, rf_hz, hf_direct_route(handle, rf_hz));
     if ((handle->device_caps & ESP_RTL_SDR_CAP_TUNER_BANDWIDTH) == 0 ||
-        !rate_uses_measured_bandwidth(static_cast<uint32_t>(pending_rate.revision ? pending_rate.value : handle->sample_rate_sps.load())) || count == 0) {
+        !rate_uses_measured_bandwidth(static_cast<uint32_t>(pending_rate.revision ? pending_rate.value : handle->sample_rate_sps.load())) || list.count == 0) {
         *out_count = 0;
         return ESP_RTL_SDR_ERR_UNSUPPORTED;
     }
-    *out_count = count;
+    *out_count = list.count;
     if (out_hz == nullptr || max_count == 0) return ESP_OK;
-    /* Same route-class rule as the count above and the plan lookup. This used to be a separate
-     * copy that ignored the direct route and read past the 4-entry HF list. */
-    const MeasuredBandwidthList list = measured_tuner_bandwidth_list(
-        handle->profile, rf_hz, hf_direct_route(handle, rf_hz));
-    const uint32_t *values = list.values;
-    const size_t n = max_count < count ? max_count : count;
-    for (size_t i = 0; i < n; ++i) out_hz[i] = values[i];
+    const size_t n = max_count < list.count ? max_count : list.count;
+    for (size_t i = 0; i < n; ++i) out_hz[i] = list.values[i];
     *out_count = n;
     return ESP_OK;
 }

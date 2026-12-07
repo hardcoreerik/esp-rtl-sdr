@@ -16,6 +16,9 @@
 struct RtlClaimTable {
     uint8_t addr[ESP_RTL_SDR_MAX_DEVICES]{};
     uint8_t owner[ESP_RTL_SDR_MAX_DEVICES]{}; /* logical index of owning handle */
+    bool temporary[ESP_RTL_SDR_MAX_DEVICES]{};
+    uint32_t probe_waiters[ESP_RTL_SDR_MAX_DEVICES]{};
+    uint32_t probe_rescan_ready = 0;
 };
 
 inline void rtl_claim_clear(RtlClaimTable *t)
@@ -86,6 +89,44 @@ inline bool rtl_claim_try(RtlClaimTable *t, uint8_t addr, uint8_t owner_slot)
     return false;
 }
 
+static_assert(ESP_RTL_SDR_MAX_DEVICES <= 32, "probe waiters fit in a slot bitmask");
+
+/** All claim and wake operations run under the shared USB session lock. */
+inline bool rtl_probe_claim_try(RtlClaimTable *t, uint8_t addr, uint8_t owner_slot)
+{
+    if (rtl_claim_find(t, addr) >= 0 || !rtl_claim_try(t, addr, owner_slot)) return false;
+    t->temporary[static_cast<size_t>(rtl_claim_find(t, addr))] = true;
+    return true;
+}
+
+inline void rtl_probe_claim_promote(RtlClaimTable *t, uint8_t addr, uint8_t owner_slot)
+{
+    const int i = rtl_claim_find(t, addr);
+    if (i < 0 || t->owner[i] != owner_slot) return;
+    // No retry for an actively owned attachment. Never invade an active stream.
+    t->temporary[i] = false;
+    t->probe_waiters[i] = 0;
+}
+
+inline bool rtl_claim_check_probe_contention(RtlClaimTable *t, uint8_t addr, uint8_t waiter_slot,
+                                              bool notify_on_release)
+{
+    const int i = rtl_claim_find(t, addr);
+    if (i < 0 || t->owner[i] == waiter_slot) return false;
+    if (notify_on_release && t->temporary[i] && waiter_slot < ESP_RTL_SDR_MAX_DEVICES)
+        t->probe_waiters[i] |= uint32_t{1} << waiter_slot;
+    return true;
+}
+
+inline bool rtl_claim_take_probe_rescan(RtlClaimTable *t, uint8_t owner_slot)
+{
+    if (t == nullptr || owner_slot >= ESP_RTL_SDR_MAX_DEVICES) return false;
+    const uint32_t bit = uint32_t{1} << owner_slot;
+    const bool pending = (t->probe_rescan_ready & bit) != 0;
+    t->probe_rescan_ready &= ~bit;
+    return pending;
+}
+
 inline void rtl_claim_release(RtlClaimTable *t, uint8_t addr, uint8_t owner_slot)
 {
     if (t == nullptr || addr == 0) {
@@ -93,8 +134,11 @@ inline void rtl_claim_release(RtlClaimTable *t, uint8_t addr, uint8_t owner_slot
     }
     for (size_t i = 0; i < ESP_RTL_SDR_MAX_DEVICES; ++i) {
         if (t->addr[i] == addr && t->owner[i] == owner_slot) {
+            if (t->temporary[i]) t->probe_rescan_ready |= t->probe_waiters[i];
             t->addr[i] = 0;
             t->owner[i] = 0;
+            t->temporary[i] = false;
+            t->probe_waiters[i] = 0;
             return;
         }
     }
@@ -102,15 +146,14 @@ inline void rtl_claim_release(RtlClaimTable *t, uint8_t addr, uint8_t owner_slot
 
 inline void rtl_claim_release_owner(RtlClaimTable *t, uint8_t owner_slot)
 {
-    if (t == nullptr) {
-        return;
-    }
+    if (t == nullptr || owner_slot >= ESP_RTL_SDR_MAX_DEVICES) return;
+    const uint32_t bit = uint32_t{1} << owner_slot;
     for (size_t i = 0; i < ESP_RTL_SDR_MAX_DEVICES; ++i) {
-        if (t->owner[i] == owner_slot && t->addr[i] != 0) {
-            t->addr[i] = 0;
-            t->owner[i] = 0;
-        }
+        t->probe_waiters[i] &= ~bit;
+        if (t->owner[i] == owner_slot && t->addr[i] != 0)
+            rtl_claim_release(t, t->addr[i], owner_slot);
     }
+    t->probe_rescan_ready &= ~bit;
 }
 
 inline int rtl_logical_alloc(bool used[ESP_RTL_SDR_MAX_DEVICES])

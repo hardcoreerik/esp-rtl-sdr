@@ -331,6 +331,9 @@ esp_err_t esp_rtl_sdr_config_validate(const esp_rtl_sdr_config_t *config)
     if (local.usb_task_core_id != 0xFF && local.usb_task_core_id > 1) {
         return ESP_ERR_INVALID_ARG;
     }
+    if (enum_bits(local.pull_ring_placement) > ESP_RTL_SDR_PULL_RING_PSRAM) {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (enum_bits(local.delivery_mode) > ESP_RTL_SDR_DELIVERY_READ) {
         return ESP_ERR_INVALID_ARG;
     }

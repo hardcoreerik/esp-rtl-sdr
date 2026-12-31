@@ -3520,12 +3520,12 @@ struct PullHeap {
  * down to 64 KiB so default drop-in still works. Explicit pull_ring_bytes
  * stays fail-closed (NO_MEM, no shrink).
  */
-static esp_err_t ensure_pull_ring(esp_rtl_sdr_handle *h)
+static esp_err_t ensure_pull_ring(esp_rtl_sdr_handle *h, TickType_t lock_ticks = kApiLockTicks)
 {
     if (h == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
-    HandleLock lk(h);
+    HandleLock lk(h, lock_ticks);
     if (!lk.ok()) {
         return ESP_RTL_SDR_ERR_TIMEOUT;
     }
@@ -3549,7 +3549,11 @@ static esp_err_t ensure_pull_ring(esp_rtl_sdr_handle *h)
 
     const size_t prefer = need;
     PullHeap heap;
-    uint8_t *buf = rtl_usb::allocate_pull(heap, prefer, auto_size, need);
+    const auto placement =
+        h->cfg.pull_ring_placement == ESP_RTL_SDR_PULL_RING_INTERNAL ? rtl_usb::PullPlacement::internal :
+        h->cfg.pull_ring_placement == ESP_RTL_SDR_PULL_RING_PSRAM ? rtl_usb::PullPlacement::psram :
+        rtl_usb::PullPlacement::any;
+    uint8_t *buf = rtl_usb::allocate_pull(heap, prefer, auto_size, need, placement);
     if (buf == nullptr) {
         RTL_LOGE(h, "pull ring alloc failed requested=%u auto=%d internal_budget=%u",
                  static_cast<unsigned>(prefer), auto_size, static_cast<unsigned>(heap.internal_budget()));
@@ -6069,8 +6073,16 @@ esp_err_t esp_rtl_sdr_read(esp_rtl_sdr_handle_t handle, uint8_t *out_buf, size_t
         return ESP_RTL_SDR_ERR_STALE_HANDLE;
     }
 
+    /* One deadline covers every wait below, so timeout_ms is the longest this call blocks. */
+    const TickType_t started = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(timeout_ms);
+    const auto remaining = [&]() -> TickType_t {
+        const TickType_t elapsed = xTaskGetTickCount() - started;
+        return elapsed < budget ? budget - elapsed : 0;
+    };
+
     {
-        HandleLock lk(handle, kQueryLockTicks);
+        HandleLock lk(handle, remaining());
         if (!lk.ok()) {
             return ESP_RTL_SDR_ERR_TIMEOUT;
         }
@@ -6084,13 +6096,16 @@ esp_err_t esp_rtl_sdr_read(esp_rtl_sdr_handle_t handle, uint8_t *out_buf, size_t
         }
     }
 
-    if (handle->acquisition) return acquisition_read(handle, out_buf, max_bytes, timeout_ms, out_bytes, nullptr);
+    if (handle->acquisition) {
+        const uint32_t left_ms = static_cast<uint32_t>(remaining()) * portTICK_PERIOD_MS;
+        return acquisition_read(handle, out_buf, max_bytes, std::min(left_ms, timeout_ms), out_bytes, nullptr);
+    }
 
     /* Lazy allocate pull ring on first read if IQ has not filled it yet. */
     {
-        esp_err_t pr = ensure_pull_ring(handle);
+        esp_err_t pr = ensure_pull_ring(handle, remaining());
         if (pr != ESP_OK) {
-            HandleLock lk(handle, kQueryLockTicks);
+            HandleLock lk(handle, remaining());
             if (lk.ok()) {
                 set_error_unlocked(handle, pr);
             }
@@ -6099,7 +6114,7 @@ esp_err_t esp_rtl_sdr_read(esp_rtl_sdr_handle_t handle, uint8_t *out_buf, size_t
     }
 
     {
-        HandleLock lk(handle, kQueryLockTicks);
+        HandleLock lk(handle, remaining());
         if (!lk.ok()) {
             return ESP_RTL_SDR_ERR_TIMEOUT;
         }
@@ -6109,12 +6124,8 @@ esp_err_t esp_rtl_sdr_read(esp_rtl_sdr_handle_t handle, uint8_t *out_buf, size_t
         }
     }
 
-    const TickType_t started = xTaskGetTickCount();
-    const TickType_t budget = pdMS_TO_TICKS(timeout_ms);
     for (;;) {
-        const TickType_t elapsed = xTaskGetTickCount() - started;
-        const TickType_t lock_budget = elapsed < budget ? budget - elapsed : 0;
-        if (xSemaphoreTake(handle->pull_mux, lock_budget) != pdTRUE) {
+        if (xSemaphoreTake(handle->pull_mux, remaining()) != pdTRUE) {
             return ESP_RTL_SDR_ERR_TIMEOUT;
         }
         /* The direct USB producer is lock-free; the mutex protects this

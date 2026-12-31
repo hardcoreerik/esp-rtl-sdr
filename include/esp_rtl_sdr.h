@@ -362,6 +362,19 @@ typedef enum {
 } esp_rtl_sdr_delivery_mode_t;
 
 /**
+ * Which memory holds the pull ring. Only the CPU copies through this buffer.
+ *
+ * ANY (default): PSRAM first, then internal RAM.
+ * INTERNAL: internal RAM only, or ESP_ERR_NO_MEM. It competes with USB DMA buffers.
+ * PSRAM: external RAM only, or ESP_ERR_NO_MEM.
+ */
+typedef enum {
+    ESP_RTL_SDR_PULL_RING_ANY = 0,
+    ESP_RTL_SDR_PULL_RING_INTERNAL = 1,
+    ESP_RTL_SDR_PULL_RING_PSRAM = 2,
+} esp_rtl_sdr_pull_ring_placement_t;
+
+/**
  * Intent presets — apps describe the mission; driver picks LO/rate defaults.
  * Does not start streaming; call start() / start_hz() after.
  */
@@ -693,9 +706,10 @@ typedef struct {
      * Optional pull-ring capacity in bytes (CU8). 0 = auto: prefer ~4× URB
      * total (min ~192 KiB, max 512 KiB), then shrink to the largest even
      * internal heap block down to 64 KiB if PSRAM/internal cannot take the
-     * preferred size (Tab5-class no-PSRAM drop-in). Non-zero is exact and
-     * fail-closed (ESP_ERR_NO_MEM, no shrink). Only allocated when the mode
-     * uses read() (lazy on first push/read).
+     * preferred size (Tab5-class no-PSRAM drop-in). Non-zero is an exact size
+     * and fail-closed (ESP_ERR_NO_MEM, no shrink); it does not choose the
+     * memory, see pull_ring_placement. Only allocated when the mode uses
+     * read() (lazy on first push/read).
      */
     size_t pull_ring_bytes;
     /**
@@ -711,6 +725,8 @@ typedef struct {
      * Normal retunes never halt/flush a healthy endpoint; hard natural-drain limit is 800 ms.
      * Shorter thresholds do not authorize cancellation. Stop/recovery have separate policies. */
     uint32_t retune_drain_grace_ms;
+    /** Memory for the pull ring. Append-only: older struct_size keeps ANY. */
+    esp_rtl_sdr_pull_ring_placement_t pull_ring_placement;
 } esp_rtl_sdr_config_t;
 
 typedef struct {
@@ -1089,7 +1105,9 @@ esp_err_t esp_rtl_sdr_get_sample_rate(esp_rtl_sdr_handle_t handle, uint32_t *out
  * Works while STREAMING; pull ring is allocated lazily on first use when needed.
  * @param out_buf  Destination; must be non-NULL.
  * @param max_bytes  Capacity; should be even (odd truncated down).
- * @param timeout_ms  0 = return immediately with whatever is buffered.
+ * @param timeout_ms  Total time this call may wait, including for internal locks.
+ *                    0 = return immediately with whatever is buffered, or
+ *                    ERR_TIMEOUT if a lock is busy.
  * @param out_bytes  Required; set to bytes copied (0 on timeout with empty buffer).
  * @return ESP_OK if any bytes copied, ERR_TIMEOUT if none within timeout while
  *         streaming, ERR_NOT_STREAMING if idle, ERR_UNSUPPORTED if mode is

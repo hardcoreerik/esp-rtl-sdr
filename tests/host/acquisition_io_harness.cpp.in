@@ -8,6 +8,7 @@
 #include <thread>
 #define pdTRUE 1
 #define pdMS_TO_TICKS(x) (x)
+#define portTICK_PERIOD_MS 1u
 using TickType_t = unsigned;
 static constexpr TickType_t portMAX_DELAY = ~TickType_t{0};
 static constexpr uint32_t kQueryLockTicks = 1;
@@ -45,7 +46,7 @@ static void xSemaphoreGive(void *p) { static_cast<std::mutex *>(p)->unlock(); }
 static bool handle_ok(esp_rtl_sdr_handle *h) { return h!=nullptr; }
 struct HandleLock { explicit HandleLock(esp_rtl_sdr_handle *, unsigned = 0) {} bool ok() { return true; } };
 static void set_error_unlocked(esp_rtl_sdr_handle *, esp_err_t) {}
-static esp_err_t ensure_pull_ring(esp_rtl_sdr_handle *) { return ESP_OK; }
+static esp_err_t ensure_pull_ring(esp_rtl_sdr_handle *, unsigned = 0) { return ESP_OK; }
 static esp_err_t check_not_reentrant(esp_rtl_sdr_handle *) { return ESP_OK; }
 static uint32_t now_ms(){return 1;}
 // ACTUAL_IO_FUNCTIONS

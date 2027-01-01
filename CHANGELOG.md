@@ -5,6 +5,8 @@
 - `esp_rtl_sdr_read()` now waits at most `timeout_ms` in total. It could previously wait 50 ms on a lock with a zero timeout, or without limit while preparing the pull ring.
 - New `config.pull_ring_placement` (`ANY`, `INTERNAL`, `PSRAM`). A non-zero `pull_ring_bytes` still picks PSRAM first under `ANY`.
 
+- New `config.keep_transfers`: a handle keeps its USB buffers until uninstall, so a dongle that reconnects can always restart its stream.
+
 ## 0.99.0 (Git tag `v0.99`)
 
 Use the Git ref `v0.99` to pin this driver. The component manifest and runtime version API report `0.99.0`.

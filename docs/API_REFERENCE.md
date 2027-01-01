@@ -574,6 +574,7 @@ Payload of `EVT_ERROR`.
 | `usb_task_core_id` | 0xFF = no affinity | 0, 1, or 0xFF |
 | `delivery_mode` | `BOTH` | `BOTH` / `CALLBACK` / `READ` (0.7.4+) |
 | `pull_ring_bytes` | 0 = auto | Even, 1 KiB…1 MiB if set; allocated before submissions when mode uses read |
+| `keep_transfers` | false | Keep bulk buffers from first start to uninstall, so restarts after a stop or unplug cannot fail on DMA memory |
 | `pull_ring_placement` | `ANY` | `esp_rtl_sdr_pull_ring_placement_t`: `ANY` tries PSRAM then internal; `INTERNAL` and `PSRAM` fail with NO_MEM rather than use the other. A non-zero size alone does not choose the memory |
 | `bind_device_index` | `ESP_RTL_SDR_BIND_ANY` | First unclaimed accepted address, or candidate index below `ESP_RTL_SDR_MAX_DEVICES` |
 | `bind_serial` | Empty | Optional exact serial match; selection does not make identical/empty serials unique |

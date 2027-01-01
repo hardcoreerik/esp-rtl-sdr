@@ -3703,7 +3703,7 @@ static void delivery_task_fn(void *arg)
     worker_task_exit(h);
 }
 
-static void free_bulk_pool(esp_rtl_sdr_handle *h)
+static void release_bulk_pool(esp_rtl_sdr_handle *h)
 {
     if (h == nullptr) {
         return;
@@ -3726,6 +3726,24 @@ static void free_bulk_pool(esp_rtl_sdr_handle *h)
         h->bulk = nullptr;
     }
     h->bulk_num = 0;
+}
+
+/* Called when a stream ends. With keep_transfers the buffers stay for the next start. */
+static void free_bulk_pool(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr || (h->cfg.keep_transfers && !h->destroying)) {
+        return;
+    }
+    release_bulk_pool(h);
+}
+
+static void fill_bulk_transfer(esp_rtl_sdr_handle *h, usb_transfer_t *x, uint32_t len)
+{
+    x->device_handle = h->dev; /* a replugged dongle has a new handle */
+    x->bEndpointAddress = ESP_RTL_SDR_BULK_EP_IN;
+    x->num_bytes = len;
+    x->callback = bulk_cb;
+    x->context = h;
 }
 
 static esp_err_t alloc_bulk_pool(esp_rtl_sdr_handle *h, uint32_t num, uint32_t len)
@@ -3754,7 +3772,13 @@ static esp_err_t alloc_bulk_pool(esp_rtl_sdr_handle *h, uint32_t num, uint32_t l
                  static_cast<unsigned>(h->live_urbs));
         return ESP_ERR_INVALID_STATE;
     }
-    free_bulk_pool(h);
+    if (h->bulk != nullptr && h->bulk_num == num && h->bulk_len == len) {
+        for (uint32_t i = 0; i < num; ++i) {
+            fill_bulk_transfer(h, h->bulk[i], len);
+        }
+        return ESP_OK;
+    }
+    release_bulk_pool(h);
     if (h->bulk != nullptr) {
         ESP_LOGE(TAG, "alloc_bulk_pool: previous pool not released");
         return ESP_ERR_INVALID_STATE;
@@ -3772,14 +3796,10 @@ static esp_err_t alloc_bulk_pool(esp_rtl_sdr_handle *h, uint32_t num, uint32_t l
                      static_cast<unsigned>(i), static_cast<unsigned>(num), static_cast<unsigned>(len),
                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                      static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)), esp_err_to_name(ret));
-            free_bulk_pool(h);
+            release_bulk_pool(h); /* never keep a partial pool */
             return ret;
         }
-        h->bulk[i]->device_handle = h->dev;
-        h->bulk[i]->bEndpointAddress = ESP_RTL_SDR_BULK_EP_IN;
-        h->bulk[i]->num_bytes = len;
-        h->bulk[i]->callback = bulk_cb;
-        h->bulk[i]->context = h;
+        fill_bulk_transfer(h, h->bulk[i], len);
     }
     return ESP_OK;
 }

@@ -727,6 +727,13 @@ typedef struct {
     uint32_t retune_drain_grace_ms;
     /** Memory for the pull ring. Append-only: older struct_size keeps ANY. */
     esp_rtl_sdr_pull_ring_placement_t pull_ring_placement;
+    /**
+     * Keep the bulk transfer buffers allocated from the first start until uninstall, across
+     * stop, errors and unplug, so a later start cannot fail for lack of DMA memory (the heap
+     * may be too fragmented by then). The memory stays taken while the handle is idle.
+     * Append-only: older struct_size keeps false.
+     */
+    bool keep_transfers;
 } esp_rtl_sdr_config_t;
 
 typedef struct {

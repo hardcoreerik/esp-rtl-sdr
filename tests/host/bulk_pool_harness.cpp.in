@@ -12,8 +12,8 @@
 #define ESP_RTL_SDR_BULK_EP_IN 0x81
 #define MALLOC_CAP_INTERNAL 1
 #define MALLOC_CAP_DMA 2
-static size_t heap_caps_get_free_size(int) { return 0; }
-static size_t heap_caps_get_largest_free_block(int) { return 0; }
+[[maybe_unused]] static size_t heap_caps_get_free_size(int) { return 0; }
+[[maybe_unused]] static size_t heap_caps_get_largest_free_block(int) { return 0; }
 struct usb_transfer_t {
     int device_handle; int bEndpointAddress; int num_bytes; void (*callback)(usb_transfer_t *); void *context;
 };

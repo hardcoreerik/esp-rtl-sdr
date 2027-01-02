@@ -1,0 +1,69 @@
+// Runs the real bulk-pool functions. The point: with keep_transfers, a restart after a stop or
+// unplug needs no new DMA memory, so it works even when the heap cannot supply any.
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include "esp_err.h"
+
+#define ESP_LOGE(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define RTL_LOGE(...) ((void)0)
+#define ESP_RTL_SDR_BULK_EP_IN 0x81
+#define MALLOC_CAP_INTERNAL 1
+#define MALLOC_CAP_DMA 2
+[[maybe_unused]] static size_t heap_caps_get_free_size(int) { return 0; }
+[[maybe_unused]] static size_t heap_caps_get_largest_free_block(int) { return 0; }
+struct usb_transfer_t {
+    int device_handle; int bEndpointAddress; int num_bytes; void (*callback)(usb_transfer_t *); void *context;
+};
+static int allocs, frees, alloc_budget;
+static esp_err_t usb_host_transfer_alloc(size_t, int, usb_transfer_t **out) {
+    if (alloc_budget <= 0) return ESP_ERR_NO_MEM;
+    --alloc_budget; ++allocs; *out = new usb_transfer_t{}; return ESP_OK;
+}
+static void usb_host_transfer_free(usb_transfer_t *x) { ++frees; delete x; }
+struct Cfg { bool keep_transfers = false; };
+struct esp_rtl_sdr_handle {
+    Cfg cfg; int dev = 1; std::atomic<bool> destroying{false};
+    usb_transfer_t **bulk = nullptr; uint32_t bulk_num = 0, bulk_len = 0, live_urbs = 0;
+};
+static void bulk_cb(usb_transfer_t *) {}
+static int drain_live_urbs(esp_rtl_sdr_handle *, int, int) { return 0; }
+
+// ACTUAL_BULK_POOL
+
+static int checks, fails;
+#define CHECK(x) do { ++checks; if (!(x)) { ++fails; std::printf("FAIL %d: %s\n", __LINE__, #x); } } while (0)
+
+int main() {
+    {   /* default: a stop frees the buffers, and a later start needs the heap again */
+        esp_rtl_sdr_handle h; allocs = frees = 0; alloc_budget = 2;
+        CHECK(alloc_bulk_pool(&h, 2, 8192) == ESP_OK);
+        free_bulk_pool(&h);
+        CHECK(h.bulk == nullptr && frees == 2);
+        CHECK(alloc_bulk_pool(&h, 2, 8192) == ESP_ERR_NO_MEM);
+    }
+    {   /* keep: stop and restart work with an exhausted heap, on the new device handle */
+        esp_rtl_sdr_handle h; h.cfg.keep_transfers = true; allocs = frees = 0; alloc_budget = 2;
+        CHECK(alloc_bulk_pool(&h, 2, 8192) == ESP_OK);
+        free_bulk_pool(&h);
+        CHECK(h.bulk != nullptr && frees == 0);
+        h.dev = 7;
+        CHECK(alloc_bulk_pool(&h, 2, 8192) == ESP_OK);
+        CHECK(allocs == 2 && h.bulk[1]->device_handle == 7);
+        alloc_budget = 4;                       /* a changed size replaces the pool */
+        CHECK(alloc_bulk_pool(&h, 2, 16384) == ESP_OK);
+        CHECK(frees == 2 && h.bulk_len == 16384);
+        h.destroying = true;                    /* uninstall really frees */
+        free_bulk_pool(&h);
+        CHECK(h.bulk == nullptr && frees == 4);
+    }
+    {   /* keep: a partial allocation is not kept */
+        esp_rtl_sdr_handle h; h.cfg.keep_transfers = true; allocs = frees = 0; alloc_budget = 1;
+        CHECK(alloc_bulk_pool(&h, 2, 8192) == ESP_ERR_NO_MEM);
+        CHECK(h.bulk == nullptr && frees == 1);
+    }
+    std::printf("bulk pool checks=%d failures=%d\n", checks, fails);
+    return fails ? 1 : 0;
+}

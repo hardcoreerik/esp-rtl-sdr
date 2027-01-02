@@ -27,5 +27,14 @@ int main() {
     check(rtl_usb::allocate_pull(explicit_size, 384*1024, false, actual) == nullptr);
     check(explicit_size.internal_requests == std::vector<size_t>({384*1024}));
     check(rtl_usb::allocate_pull(explicit_size, 1024, false, actual) != nullptr && actual == 1024);
+    using rtl_usb::PullPlacement;
+    Heap both; both.external = 512*1024; both.limit = 512*1024;
+    check(rtl_usb::allocate_pull(both, 256*1024, false, actual, PullPlacement::internal) != nullptr);
+    check(both.internal_requests == std::vector<size_t>({256*1024}));
+    Heap no_internal; no_internal.external = 512*1024;
+    check(rtl_usb::allocate_pull(no_internal, 256*1024, false, actual, PullPlacement::internal) == nullptr);
+    Heap no_psram; no_psram.limit = 512*1024;
+    check(rtl_usb::allocate_pull(no_psram, 256*1024, false, actual, PullPlacement::psram) == nullptr);
+    check(no_psram.internal_requests.empty());
     std::printf("pull allocation failures=%d\n", fails); return fails ? 1 : 0;
 }

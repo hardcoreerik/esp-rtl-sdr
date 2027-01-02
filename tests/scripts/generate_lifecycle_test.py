@@ -209,6 +209,16 @@ template = (root / "tests/host/start_alloc_harness.cpp.in").read_text()
 Path(sys.argv[1]).with_name("test_actual_start_alloc.cpp").write_text(
     template.replace("// ACTUAL_START_ALLOCATIONS", source[allocation_start:allocation_end]))
 
+template = (root / "tests/host/bulk_pool_harness.cpp.in").read_text()
+Path(sys.argv[1]).with_name("test_actual_bulk_pool.cpp").write_text(template.replace(
+    "// ACTUAL_BULK_POOL", "\n".join(function(source, name) for name in [
+        "static void release_bulk_pool(", "static void free_bulk_pool(",
+        "static void fill_bulk_transfer(", "static esp_err_t alloc_bulk_pool("])))
+
+template = (root / "tests/host/read_timeout_harness.cpp.in").read_text()
+Path(sys.argv[1]).with_name("test_actual_read_timeout.cpp").write_text(
+    template.replace("// ACTUAL_READ", function(source, "esp_err_t esp_rtl_sdr_read(")))
+
 template = (root / "tests/host/acquisition_io_harness.cpp.in").read_text()
 functions = [function(source, name) for name in ["static size_t pull_ring_used(",
     "static size_t pull_ring_space(", "static esp_err_t acquisition_read(",

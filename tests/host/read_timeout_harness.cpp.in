@@ -1,0 +1,90 @@
+// Runs the real esp_rtl_sdr_read() with a fake clock: every lock is held by someone else for
+// a while, and the call must still return within timeout_ms.
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include "esp_err.h"
+
+using TickType_t = uint32_t;
+using SemaphoreHandle_t = int *;
+#define portMAX_DELAY 0xffffffffu
+#define portTICK_PERIOD_MS 1u
+#define pdMS_TO_TICKS(ms) static_cast<TickType_t>(ms)
+#define pdTRUE 1
+#define ESP_RTL_SDR_ERR_TIMEOUT 1001
+#define ESP_RTL_SDR_ERR_NOT_STREAMING 1002
+#define ESP_RTL_SDR_ERR_UNSUPPORTED 1003
+#define ESP_RTL_SDR_ERR_NOT_READY 1004
+#define ESP_RTL_SDR_ERR_STALE_HANDLE 1005
+#define ESP_RTL_SDR_STATE_STREAMING 2
+
+static TickType_t now, busy_until, longest_wait;
+static TickType_t xTaskGetTickCount() { return now; }
+static bool wait_for_free(TickType_t ticks) {
+    longest_wait = std::max(longest_wait, ticks);
+    if (now >= busy_until) return true;
+    const TickType_t left = busy_until - now;
+    if (ticks >= left) { now = busy_until; return true; }
+    now += ticks;
+    return false;
+}
+static int xSemaphoreTake(SemaphoreHandle_t, TickType_t ticks) { if (wait_for_free(ticks)) return pdTRUE; return 0; }
+static void xSemaphoreGive(SemaphoreHandle_t) {}
+static void vTaskDelay(TickType_t t) { now += t; }
+
+struct Metrics { uint64_t bytes_consumed = 0; };
+struct Cfg { int delivery_mode = 0; };
+struct esp_rtl_sdr_handle {
+    int state = ESP_RTL_SDR_STATE_STREAMING; bool streaming = true; Cfg cfg; void *acquisition = nullptr;
+    uint8_t *pull_buf = nullptr; SemaphoreHandle_t pull_mux = nullptr, pull_sem = nullptr;
+    size_t pull_cap = 0; std::atomic<size_t> pull_r{0}, pull_w{0}; Metrics metrics; int metrics_mux = 0;
+};
+using esp_rtl_sdr_handle_t = esp_rtl_sdr_handle *;
+struct RtlMetricsGuard { explicit RtlMetricsGuard(int &) {} };
+class HandleLock {
+public:
+    HandleLock(esp_rtl_sdr_handle *, TickType_t ticks = portMAX_DELAY) : ok_(wait_for_free(ticks)) {}
+    bool ok() const { return ok_; }
+private:
+    bool ok_;
+};
+static bool handle_ok(const esp_rtl_sdr_handle *h) { return h != nullptr; }
+static void set_error_unlocked(esp_rtl_sdr_handle *, esp_err_t) {}
+static bool esp_rtl_sdr_delivery_mode_uses_read(int) { return true; }
+static esp_err_t ensure_pull_ring(esp_rtl_sdr_handle *, TickType_t ticks = portMAX_DELAY) {
+    return wait_for_free(ticks) ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT;
+}
+static esp_err_t acquisition_read(esp_rtl_sdr_handle *, uint8_t *, size_t, uint32_t, size_t *, void *) { return ESP_OK; }
+
+// ACTUAL_READ
+
+static int checks, fails;
+#define CHECK(x) do { ++checks; if (!(x)) { ++fails; std::printf("FAIL %d: %s\n", __LINE__, #x); } } while (0)
+
+int main() {
+    static uint8_t ring[64], out[16]; static int mux;
+    esp_rtl_sdr_handle h; h.pull_buf = ring; h.pull_cap = sizeof(ring); h.pull_mux = &mux;
+    size_t n = 0;
+    auto run = [&](TickType_t held, uint32_t timeout) {
+        now = 1000; busy_until = 1000 + held; longest_wait = 0;
+        return esp_rtl_sdr_read(&h, out, sizeof(out), timeout, &n);
+    };
+    /* A lock held longer than the timeout: give up at the timeout, not at 50 ms or never. */
+    for (uint32_t timeout : {0u, 10u, 200u}) {
+        CHECK(run(100000, timeout) == ESP_RTL_SDR_ERR_TIMEOUT);
+        CHECK(now - 1000 <= timeout);
+        CHECK(longest_wait <= timeout);
+    }
+    /* A lock freed inside the timeout: the call waits for it and reads. */
+    h.pull_w = 16;
+    CHECK(run(120, 200) == ESP_OK);
+    CHECK(n == 16);
+    CHECK(now - 1000 <= 200);
+    /* Nothing buffered and nothing arriving: total wait is still the timeout. */
+    CHECK(run(60, 100) == ESP_RTL_SDR_ERR_TIMEOUT);
+    CHECK(now - 1000 <= 100);
+    std::printf("read timeout checks=%d failures=%d\n", checks, fails);
+    return fails ? 1 : 0;
+}
